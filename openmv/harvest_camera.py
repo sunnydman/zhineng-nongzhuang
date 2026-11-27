@@ -111,10 +111,12 @@ def detect_frame(img, detector):
     if cfg.TREE_LAB is None or cfg.TREE_LAB == cfg.GREEN_LAB:
         tree_blobs = detect(green_image, (1, 1), cfg.ROI, cfg.HARVEST_TREE_MIN_PIXELS,
                             cfg.HARVEST_TREE_MIN_AREA)
+        tree_visible = any(detector.is_tree(blob) for blob in tree_blobs)
     else:
-        tree_blobs = detect(img, cfg.TREE_LAB, cfg.ROI, cfg.HARVEST_TREE_MIN_PIXELS,
-                            cfg.HARVEST_TREE_MIN_AREA)
-    tree_visible = any(detector.is_tree(blob) for blob in tree_blobs)
+        tree_blobs = detect(img, cfg.TREE_LAB, cfg.ROI, 120, 400)
+        in_region = [blob for blob in tree_blobs if contains(cfg.HARVEST_TREE_REGION, blob)]
+        tree_visible = (any(detector.is_tree_branch(blob) for blob in in_region)
+                        or sum(blob[6] for blob in in_region) >= 450)
     radius = cfg.GREEN_OPEN_RADIUS_PX
     if radius > 0:
         green_image.open(radius)

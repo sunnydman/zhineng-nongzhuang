@@ -80,9 +80,10 @@ HARVEST_CENTER_X_PX = 185  # 覆盖实测对准区 cx=176~205。
 HARVEST_CENTER_TOLERANCE_PX = 18  # 闭环微调对中容差 ±18px (~±1.3cm @1.4px/mm)，稳准停在青果正中。
 HARVEST_TRACK_HALF_WIDTH_PX = 140  # 全幅提前发现青果（x=45..325），一出现即刻触发刹停微调。
 HARVEST_FRUIT_MIN_ASPECT = 0.50  # 停车版短边/长边，过滤细长树干。
-# (短边、长边、外框面积、有效绿像素数的下限)，先填入台架同源初值解锁出杆测试，后续按实拍精调
-HARVEST_HIGH_CLOSE_MIN = (30, 38, 1500, 1200)
-HARVEST_LOW_CLOSE_MIN = (28, 36, 1300, 1000)
+# (短边、长边、外框面积、有效绿像素数的下限)：近排实测 ~43x49/1530px，后排隔垄远果 ~14x16/170px；
+# 放宽到 (24,30,900,680) 仍高于后排 4 倍以上，同时避免高位/微斜近果被误判 FAR 漏停
+HARVEST_HIGH_CLOSE_MIN = (24, 30, 900, 680)
+HARVEST_LOW_CLOSE_MIN = (24, 30, 900, 680)
 HARVEST_OCCLUSION_FRAMES = 3  # 并入树体时保留上一独立果框，仅作诊断。
 # 按两段补光录像试调。强光处近中性的白斑需配合绿色果皮，修复框只作观察。
 HARVEST_GLARE_LAB = (94, 100, -16, 16, -12, 18)

@@ -47,16 +47,21 @@ CorridorTracker gTracker;
 MissionController gMission;
 ServoController gServos;
 
-// 见绿果立马刹停 -> 静止3帧均值确认 -> 编码器精微调到视觉中心(±12px) -> D35击打 -> 静止复核确认打落(未落自动补打1次)
-enum HarvestAlignState : uint8_t { HA_OFF, HA_PEEK, HA_NUDGE, HA_STRIKE, HA_VERIFY };
+// 每棵树先停在果树中间静止观察(必要时前后±55mm扫看) -> 3帧均值确认 -> 编码器精微调到视觉中心(±12px) -> D35击打 -> 静止复核确认打落(未落自动补打1次)
+enum HarvestAlignState : uint8_t { HA_OFF, HA_APPROACH, HA_PEEK, HA_NUDGE, HA_STRIKE, HA_VERIFY };
 HarvestAlignState gAlignState = HA_OFF;
 uint32_t gAlignStateMs = 0;
 uint32_t gAlignBrakeMs = 0;
 bool gAlignBraking = false;
 bool gAlignLaneForward = true;
 bool gAlignBacktracked = false;
+bool gAlignSawGreen = false;
+uint8_t gAlignScanStage = 0;  // 0=果树正中首看, 1=顺行+55mm扫看, 2=逆行-55mm扫看
 uint8_t gAlignStrikeCount = 0;
 float gAlignOriginMm = 0.0f;
+float gApproachStartMm = 0.0f;
+float gApproachTargetMm = 0.0f;
+uint8_t gApproachNoNearStreak = 0;
 float gAlignNudgeStartMm = 0.0f;
 float gAlignNudgeTargetMm = 0.0f;
 float gAlignYawDeg = 0.0f;
@@ -71,10 +76,15 @@ char gAlignConfirmTarget = 'N';
 int8_t gHarvestStrikeChannel = -1;
 
 uint8_t gMatchHarvestLane = 0;
+uint8_t gLaneTreeStops = 0;
 float gMatchLaneStartMm = 0.0f;
 bool gCooldownActive = false;
 float gCooldownStartMm = 0.0f;
 float gCooldownDistMm = HARVEST_TREE_COOLDOWN_MM;
+uint16_t gOffLastSeq = 0;
+bool gOffHasSeq = false;
+uint8_t gNearTreeStreak = 0;
+uint8_t gClearTreeStreak = 0;
 
 bool gStreamTelemetry = false;
 uint32_t gLastTelemetryMs = 0;
@@ -115,6 +125,8 @@ void resetHarvestState() {
   gAlignState = HA_OFF;
   gAlignBraking = false;
   gAlignBacktracked = false;
+  gAlignSawGreen = false;
+  gAlignScanStage = 0;
   gAlignStrikeCount = 0;
   gAlignSteps = 0;
   gAlignHasSeq = false;
@@ -122,8 +134,13 @@ void resetHarvestState() {
   gAlignClearStreak = 0;
   gAlignErrSum = 0;
   gAlignConfirmTarget = 'N';
+  gApproachNoNearStreak = 0;
   gMatchHarvestLane = 0;
+  gLaneTreeStops = 0;
   gCooldownActive = false;
+  gOffHasSeq = false;
+  gNearTreeStreak = 0;
+  gClearTreeStreak = 0;
   gTracker.setHarvestPause(false);
   gTracker.setHarvestSpeedCap(-1);
 }
@@ -175,6 +192,8 @@ void resumeAfterHarvest(float odomMm, float cooldownMm) {
   gAlignState = HA_OFF;
   gAlignBraking = false;
   gAlignBacktracked = false;
+  gAlignSawGreen = false;
+  gAlignScanStage = 0;
   gAlignStrikeCount = 0;
   gAlignSteps = 0;
   gAlignHasSeq = false;
@@ -182,10 +201,35 @@ void resumeAfterHarvest(float odomMm, float cooldownMm) {
   gAlignClearStreak = 0;
   gAlignErrSum = 0;
   gAlignConfirmTarget = 'N';
+  gApproachNoNearStreak = 0;
   gCooldownActive = true;
   gCooldownStartMm = odomMm;
   gCooldownDistMm = cooldownMm;
+  gOffHasSeq = false;
+  gNearTreeStreak = 0;
+  gClearTreeStreak = 0;
   gTracker.setHarvestPause(false);
+}
+
+void startTreeStopAtCurrentPos(uint8_t lane, bool isFwd, float odom, uint32_t nowMs, const __FlashStringHelper* reason) {
+  gAlignYawDeg = gImu.isOnline(nowMs) ? gImu.yawDeg() : gMission.nominalHeadingDeg();
+  gAlignUseImu = gImu.isOnline(nowMs);
+  gAlignLaneForward = isFwd;
+  gAlignBacktracked = false;
+  gAlignSawGreen = false;
+  gAlignScanStage = 0;
+  gAlignStrikeCount = 0;
+  gAlignOriginMm = odom;
+  gAlignSteps = 0;
+  ++gLaneTreeStops;
+  gTracker.setHarvestPause(true);
+  Serial.print(F("[HV] L"));
+  Serial.print(lane);
+  Serial.print(F(" Tree#"));
+  Serial.print(gLaneTreeStops);
+  Serial.print(' ');
+  Serial.println(reason);
+  enterAlignPeek(nowMs, true);
 }
 
 void updateMatchHarvest(uint32_t nowMs) {
@@ -206,8 +250,12 @@ void updateMatchHarvest(uint32_t nowMs) {
   const uint8_t lane = gMission.currentLane();
   if (lane != gMatchHarvestLane) {
     gMatchHarvestLane = lane;
+    gLaneTreeStops = 0;
     gMatchLaneStartMm = odom;
     gCooldownActive = false;
+    gOffHasSeq = false;
+    gNearTreeStreak = 0;
+    gClearTreeStreak = 0;
     gAlignState = HA_OFF;
     gAlignBraking = false;
     gTracker.setHarvestPause(false);
@@ -215,6 +263,13 @@ void updateMatchHarvest(uint32_t nowMs) {
 
   const auto& frame = harvestFrame(nowMs);
   const bool camFresh = stopCameraFresh(frame, nowMs);
+  const bool isFwd = (gTracker.status().mode == MODE_TRACK_FWD);
+  const auto& leadUs = gUltrasonics.get(isFwd ? US_FRONT : US_REAR);
+  const uint16_t endStopMm =
+      (lane < gMission.totalLanes())
+          ? DEFAULT_STRAFE_END_STOP_MM
+          : (isFwd ? gTracker.params().frontStopMm : gTracker.params().rearStopMm);
+  const uint16_t endGuardMm = endStopMm + 25U;
 
   if (gAlignBraking && (nowMs - gAlignBrakeMs) >= HARVEST_END_BRAKE_MS) {
     gMotors.stopAll();
@@ -226,9 +281,30 @@ void updateMatchHarvest(uint32_t nowMs) {
       gTracker.setHarvestSpeedCap(-1);
       return;
     }
-    if (gCooldownActive && fabs(odom - gCooldownStartMm) >= gCooldownDistMm) {
-      gCooldownActive = false;
+
+    const bool newFrame = !gOffHasSeq || (frame.seq != gOffLastSeq);
+    if (newFrame) {
+      gOffHasSeq = true;
+      gOffLastSeq = frame.seq;
+      if (frame.nearFruit) {
+        if (gNearTreeStreak < 255) ++gNearTreeStreak;
+        gClearTreeStreak = 0;
+      } else {
+        gNearTreeStreak = 0;
+        if (gClearTreeStreak < 255) ++gClearTreeStreak;
+      }
     }
+
+    if (gCooldownActive) {
+      const float cdMoved = fabs(odom - gCooldownStartMm);
+      const bool clearedTree = (cdMoved >= gCooldownDistMm) &&
+                               (gClearTreeStreak >= HARVEST_COOLDOWN_CLEAR_FRAMES);
+      if (clearedTree || cdMoved >= HARVEST_COOLDOWN_FORCE_CLEAR_MM) {
+        gCooldownActive = false;
+        gNearTreeStreak = frame.nearFruit ? 1 : 0;
+      }
+    }
+
     gTracker.setHarvestSpeedCap(
         (!gCooldownActive && frame.nearFruit) ? HARVEST_MATCH_NEAR_PWM : HARVEST_MATCH_CRUISE_PWM);
 
@@ -238,32 +314,83 @@ void updateMatchHarvest(uint32_t nowMs) {
     if (fabs(odom - gMatchLaneStartMm) < HARVEST_LANE_ENTRY_GUARD_MM) {
       return;
     }
-
-    // 接近端头停机区时不再触发击打，防止停车微调撞端墙
-    const bool isFwd = (gTracker.status().mode == MODE_TRACK_FWD);
-    const auto& leadUs = gUltrasonics.get(isFwd ? US_FRONT : US_REAR);
-    const uint16_t endGuardMm =
-        (lane < gMission.totalLanes() ? DEFAULT_STRAFE_END_STOP_MM
-                                      : (isFwd ? gTracker.params().frontStopMm : gTracker.params().rearStopMm)) +
-        25U;
     if (leadUs.valid && leadUs.filteredMm <= endGuardMm) {
       return;
     }
 
-    if (frame.hasErr) {
-      gAlignYawDeg = gImu.isOnline(nowMs) ? gImu.yawDeg() : gMission.nominalHeadingDeg();
-      gAlignUseImu = gImu.isOnline(nowMs);
-      gAlignLaneForward = isFwd;
-      gAlignBacktracked = false;
-      gAlignStrikeCount = 0;
-      gAlignOriginMm = odom;
-      gAlignSteps = 0;
-      gTracker.setHarvestPause(true);
+    // 情况 1：青果已逼近画面中线，直接电磁刹停进入静止观察+微调
+    if (frame.hasErr && abs(frame.errPx) <= 40) {
+      startTreeStopAtCurrentPos(lane, isFwd, odom, nowMs, F("GREEN_CENTER->STOP"));
+      return;
+    }
+
+    // 情况 2：连续 2 帧新包看到果树或果实(nearFruit=1)，先慢速滑入果树正中停稳再看，绝不漏树
+    if (gNearTreeStreak >= HARVEST_TREE_TRIGGER_FRAMES) {
+      gApproachStartMm = odom;
+      gApproachTargetMm = isFwd ? HARVEST_TREE_ADVANCE_FWD_MM : HARVEST_TREE_ADVANCE_REV_MM;
+      gApproachNoNearStreak = 0;
+      gAlignHasSeq = true;
+      gAlignLastSeq = frame.seq;
+      gAlignState = HA_APPROACH;
+      gAlignStateMs = nowMs;
+      gTracker.setHarvestSpeedCap(HARVEST_MATCH_NEAR_PWM);
       Serial.print(F("[HV] L"));
       Serial.print(lane);
-      Serial.print(F(" GREEN->STOP errPx="));
-      Serial.println(frame.errPx);
-      enterAlignPeek(nowMs, true);
+      Serial.print(F(" TREE->APPROACH "));
+      Serial.print(gApproachTargetMm, 0);
+      Serial.println(F("mm"));
+    }
+    return;
+  }
+
+  if (gAlignState == HA_APPROACH) {
+    if (!camFresh || (nowMs - gAlignStateMs) >= 2500UL) {
+      gAlignState = HA_OFF;
+      gNearTreeStreak = 0;
+      return;
+    }
+    gTracker.setHarvestSpeedCap(HARVEST_MATCH_NEAR_PWM);
+
+    const float moved = fabs(odom - gApproachStartMm);
+    const bool newFrame = !gAlignHasSeq || (frame.seq != gAlignLastSeq);
+    if (newFrame) {
+      gAlignHasSeq = true;
+      gAlignLastSeq = frame.seq;
+      if (frame.nearFruit) {
+        gApproachNoNearStreak = 0;
+      } else if (gApproachNoNearStreak < 255) {
+        ++gApproachNoNearStreak;
+      }
+    }
+
+    // 若快撞端墙，直接退回让巡线正常端头停机
+    if (leadUs.valid && leadUs.filteredMm <= endStopMm + 12U) {
+      gAlignState = HA_OFF;
+      gNearTreeStreak = 0;
+      return;
+    }
+
+    // 刚滑行不到 45mm 就连续 3 帧丢失树影且无青果 -> 判定偶发杂波，不停车继续巡航
+    if (moved < 45.0f && !frame.hasErr && gApproachNoNearStreak >= 3) {
+      gAlignState = HA_OFF;
+      gNearTreeStreak = 0;
+      return;
+    }
+
+    // 滑行中青果已到中线附近 -> 提前刹停，绝不冲过头
+    const bool greenReachedCenter =
+        frame.hasErr && ((isFwd && frame.errPx <= 20) || (!isFwd && frame.errPx >= -20));
+    if (greenReachedCenter) {
+      startTreeStopAtCurrentPos(lane, isFwd, odom, nowMs, F("APPROACH->GREEN_STOP"));
+      return;
+    }
+
+    // 到达果树中间（或靠近端头保护线 / 窄树已过半）-> 电磁刹停静止看树
+    if (moved >= gApproachTargetMm ||
+        (leadUs.valid && leadUs.filteredMm <= endGuardMm) ||
+        (moved >= 45.0f && gApproachNoNearStreak >= 3)) {
+      startTreeStopAtCurrentPos(lane, isFwd, odom, nowMs, F("MID_TREE->STOP"));
+      return;
     }
     return;
   }
@@ -282,26 +409,95 @@ void updateMatchHarvest(uint32_t nowMs) {
       return;
     }
 
-    // 若首停刹停略冲过视野边缘导致静止 750ms 仍未看到果，自动逆行进方向回拉 45mm 把果拉回视野
-    if (gAlignSteps == 0 && !gAlignBacktracked && gAlignConfirmStreak == 0 &&
-        (nowMs - gAlignStateMs) >= 750UL) {
-      const float backMm = gAlignLaneForward ? -HARVEST_LOST_BACKTRACK_MM : HARVEST_LOST_BACKTRACK_MM;
+    // 静止扫看策略：
+    //   A) 尚未见过青果：正中看 650ms -> 无果则顺行进微移 +55mm 看 550ms -> 仍无则逆回 -110mm(正中后 55mm) 看 550ms -> 仍无即确认全黄/空树放行
+    //   B) 之前已见过青果但微调后丢失：回拉 45mm 找回
+    const uint32_t waitMs = nowMs - gAlignStateMs;
+    if (gAlignConfirmStreak == 0) {
+      const float travelSign = gAlignLaneForward ? 1.0f : -1.0f;
       const auto& fUs = gUltrasonics.get(US_FRONT);
       const auto& bUs = gUltrasonics.get(US_REAR);
-      const bool blocked =
-          (backMm > 0.0f && fUs.valid && fUs.filteredMm <= gTracker.params().frontStopMm + 20U) ||
-          (backMm < 0.0f && bUs.valid && bUs.filteredMm <= gTracker.params().rearStopMm + 20U);
-      gAlignBacktracked = true;
-      if (!blocked) {
-        Serial.print(F("[HV] Backtrack "));
-        Serial.print(backMm, 0);
-        Serial.println(F("mm"));
-        gAlignNudgeStartMm = odom;
-        gAlignNudgeTargetMm = backMm;
-        gAlignState = HA_NUDGE;
-        gAlignStateMs = nowMs;
-        gAlignBraking = false;
-        return;
+      auto canMoveMm = [&](float deltaMm) -> bool {
+        if (deltaMm > 0.0f && fUs.valid && fUs.filteredMm <= gTracker.params().frontStopMm + 20U) {
+          return false;
+        }
+        if (deltaMm < 0.0f && bUs.valid && bUs.filteredMm <= gTracker.params().rearStopMm + 20U) {
+          return false;
+        }
+        return fabs((odom + deltaMm) - gAlignOriginMm) <= HARVEST_ALIGN_MAX_RANGE_MM;
+      };
+
+      if (!gAlignSawGreen && gAlignSteps == 0) {
+        const uint32_t stageWait =
+            (gAlignScanStage == 0) ? HARVEST_PEEK_CENTER_WAIT_MS : HARVEST_PEEK_SIDE_WAIT_MS;
+        if (waitMs >= stageWait) {
+          if (gAlignScanStage == 0) {
+            const float stepFwd = HARVEST_PEEK_SCAN_STEP_MM * travelSign;
+            const float stepBack = -HARVEST_PEEK_SCAN_STEP_MM * travelSign;
+            if (canMoveMm(stepFwd)) {
+              gAlignScanStage = 1;
+              Serial.print(F("[HV] Scan +"));
+              Serial.print(HARVEST_PEEK_SCAN_STEP_MM, 0);
+              Serial.println(F("mm"));
+              gAlignNudgeStartMm = odom;
+              gAlignNudgeTargetMm = stepFwd;
+              gAlignState = HA_NUDGE;
+              gAlignStateMs = nowMs;
+              gAlignBraking = false;
+              return;
+            } else if (canMoveMm(stepBack)) {
+              gAlignScanStage = 2;
+              Serial.print(F("[HV] Scan -"));
+              Serial.print(HARVEST_PEEK_SCAN_STEP_MM, 0);
+              Serial.println(F("mm"));
+              gAlignNudgeStartMm = odom;
+              gAlignNudgeTargetMm = stepBack;
+              gAlignState = HA_NUDGE;
+              gAlignStateMs = nowMs;
+              gAlignBraking = false;
+              return;
+            } else {
+              Serial.println(F("[HV] No green (wall) -> resume"));
+              resumeAfterHarvest(odom, HARVEST_FAIL_COOLDOWN_MM);
+              return;
+            }
+          } else if (gAlignScanStage == 1) {
+            const float stepBack2 = -2.0f * HARVEST_PEEK_SCAN_STEP_MM * travelSign;
+            if (canMoveMm(stepBack2)) {
+              gAlignScanStage = 2;
+              Serial.print(F("[HV] Scan -"));
+              Serial.print(2.0f * HARVEST_PEEK_SCAN_STEP_MM, 0);
+              Serial.println(F("mm"));
+              gAlignNudgeStartMm = odom;
+              gAlignNudgeTargetMm = stepBack2;
+              gAlignState = HA_NUDGE;
+              gAlignStateMs = nowMs;
+              gAlignBraking = false;
+              return;
+            }
+            Serial.println(F("[HV] No green on tree -> resume"));
+            resumeAfterHarvest(odom, HARVEST_FAIL_COOLDOWN_MM);
+            return;
+          } else {
+            Serial.println(F("[HV] No green on tree -> resume"));
+            resumeAfterHarvest(odom, HARVEST_FAIL_COOLDOWN_MM);
+            return;
+          }
+        }
+      } else if (!gAlignBacktracked && waitMs >= 750UL) {
+        const float backMm = -HARVEST_LOST_BACKTRACK_MM * travelSign;
+        gAlignBacktracked = true;
+        if (canMoveMm(backMm)) {
+          Serial.print(F("[HV] Backtrack "));
+          Serial.print(backMm, 0);
+          Serial.println(F("mm"));
+          gAlignNudgeStartMm = odom;
+          gAlignNudgeTargetMm = backMm;
+          gAlignState = HA_NUDGE;
+          gAlignStateMs = nowMs;
+          gAlignBraking = false;
+          return;
+        }
       }
     }
 
@@ -318,6 +514,7 @@ void updateMatchHarvest(uint32_t nowMs) {
       gAlignConfirmTarget = 'N';
       return;
     }
+    gAlignSawGreen = true;
     if (gAlignConfirmStreak == 0 || frame.target == gAlignConfirmTarget) {
       gAlignConfirmTarget = frame.target;
       gAlignErrSum += frame.errPx;
@@ -456,6 +653,7 @@ void updateMatchHarvest(uint32_t nowMs) {
         Serial.println(F("[HV] STILL GREEN -> re-align & strike #2"));
         gAlignOriginMm = odom;
         gAlignSteps = 0;
+        gAlignSawGreen = true;
         gAlignBacktracked = true;
         enterAlignPeek(nowMs, false);
       }

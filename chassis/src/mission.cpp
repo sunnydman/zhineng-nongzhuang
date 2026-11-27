@@ -562,6 +562,9 @@ void MissionController::update(uint32_t nowMs) {
           } else {
             isRightCarpetDetected(nowMs, &camOnline);
           }
+          const bool isLastStrafe = (job_ == JOB_FULL_MATCH || job_ == JOB_SNAKE) &&
+                                    (totalLanes_ > 0) && ((currentLane_ + 1) >= totalLanes_);
+          const uint16_t lastExtraMm = isLastStrafe ? DEFAULT_LAST_STRAFE_EXTRA_MM : 0U;
           Serial.print(F("[MISSION] 开始向右平移跨垄 ["));
           Serial.print(startCarpet ? F("毛毯档-OpenMV")
                                    : (carpetCrossUsed_ >= CARPET_MAX_TRIGGERS
@@ -570,10 +573,15 @@ void MissionController::update(uint32_t nowMs) {
           Serial.print(F("]（外墙="));
           Serial.print(DEFAULT_STRAFE_WALL_MM);
           Serial.print(F("mm, 对中+"));
-          Serial.print(startCarpet ? DEFAULT_STRAFE_CARPET_CENTER_MM : DEFAULT_STRAFE_CENTER_MM);
+          Serial.print((startCarpet ? DEFAULT_STRAFE_CARPET_CENTER_MM : DEFAULT_STRAFE_CENTER_MM) + lastExtraMm);
           Serial.print(F("mm / 上限 "));
-          Serial.print(startCarpet ? DEFAULT_STRAFE_CARPET_MAX_MM : DEFAULT_STRAFE_MAX_MM);
-          Serial.println(F("mm）"));
+          Serial.print((startCarpet ? DEFAULT_STRAFE_CARPET_MAX_MM : DEFAULT_STRAFE_MAX_MM) + lastExtraMm);
+          if (isLastStrafe) {
+            Serial.print(F("mm [末次+1cm]"));
+          } else {
+            Serial.print(F("mm"));
+          }
+          Serial.println(F("）"));
         } else {
           Serial.print(F("[MISSION] 开始跨垄（内侧扫垄 + 编码器 "));
           Serial.print(params_.crossCenterMm);
@@ -704,15 +712,20 @@ void MissionController::update(uint32_t nowMs) {
 
     case MS_RETURN_REVERSE:
       if (tracker_->hasReachedEnd()) {
-        motors_->stopAll();
-        Serial.println(F("[MISSION] 倒车已对齐入口上方 -> 准备转向回库"));
+        motors_->brakeAll();
+        Serial.println(F("[MISSION] 倒车已对齐入口上方 -> 电磁刹停准备转向回库"));
         enterState(MS_SETTLE_BEFORE_HOME, nowMs);
       }
       return;
 
     case MS_SETTLE_BEFORE_HOME:
-      motors_->stopAll();
-      if ((nowMs - stateEnterMs_) >= params_.settleMs) {
+      if ((nowMs - stateEnterMs_) < 70UL) {
+        motors_->brakeAll();
+      } else {
+        motors_->stopAll();
+      }
+      if ((nowMs - stateEnterMs_) >= max(static_cast<uint32_t>(params_.settleMs), 140UL)) {
+        motors_->stopAll();
         // 不掉头模式下，无论奇偶沟停在左围栏前车头均朝 -90°(+X)，统一右转 90° 到 180°(-Y) 面向入口
         bool turnLeftToHome = KEEP_HEADING_NO_UTURN ? false : ((totalLanes_ % 2) == 0);
         int8_t arcSign = turnLeftToHome ? +1 : -1;
@@ -1168,11 +1181,11 @@ bool MissionController::stepP1ShiftRight(uint32_t nowMs) {
 bool MissionController::stepCrossStrafe(uint32_t nowMs) {
   const uint32_t elapsed = nowMs - stateEnterMs_;
 
-  // 安全保护 1：向右平移方向（US_RIGHT）接近下外围栏时立刻停住
+  // 安全保护 1：向右平移方向（US_RIGHT）接近下外围栏时立刻停住（仅末次 L6->L7 会触发，115mm 适配居中 ~100mm）
   const auto& rightUs = sensors_->get(US_RIGHT);
   if (rightUs.lastUpdateMs != lastFrontMs_) {
     lastFrontMs_ = rightUs.lastUpdateMs;
-    if (rightUs.valid && rightUs.filteredMm <= 125U) {
+    if (rightUs.valid && rightUs.filteredMm <= DEFAULT_STRAFE_BOTTOM_STOP_MM) {
       frontStopStreak_++;
     } else {
       frontStopStreak_ = 0;
@@ -1212,8 +1225,11 @@ bool MissionController::stepCrossStrafe(uint32_t nowMs) {
       Serial.println(F("[STRAFE_CROSS] 右相机离线且检测到掉速卡毯 -> 自动切毛毯档(加力+755mm)"));
     }
   }
+  const bool isLastStrafe = (job_ == JOB_FULL_MATCH || job_ == JOB_SNAKE) &&
+                            (totalLanes_ > 0) && ((currentLane_ + 1) >= totalLanes_);
+  const uint16_t lastExtraMm = isLastStrafe ? DEFAULT_LAST_STRAFE_EXTRA_MM : 0U;
   const uint16_t maxStrafeMm =
-      strafeCarpetMode_ ? DEFAULT_STRAFE_CARPET_MAX_MM : DEFAULT_STRAFE_MAX_MM;
+      (strafeCarpetMode_ ? DEFAULT_STRAFE_CARPET_MAX_MM : DEFAULT_STRAFE_MAX_MM) + lastExtraMm;
 
   // 安全保护 2：横向编码器总里程硬兜底（平地 690mm / 毛毯 755mm）
   if (encoders_ != nullptr) {
@@ -1286,7 +1302,7 @@ bool MissionController::stepCrossStrafe(uint32_t nowMs) {
   if (crossPhase_ == CROSS_CENTER_ADVANCE) {
     if (encoders_ != nullptr) {
       const uint16_t centerTargetMm =
-          strafeCarpetMode_ ? DEFAULT_STRAFE_CARPET_CENTER_MM : DEFAULT_STRAFE_CENTER_MM;
+          (strafeCarpetMode_ ? DEFAULT_STRAFE_CARPET_CENTER_MM : DEFAULT_STRAFE_CENTER_MM) + lastExtraMm;
       float movedMm = encoders_->strafeDistanceMm() - crossCenterStartDistMm_;
       if (movedMm >= static_cast<float>(centerTargetMm)) {
         Serial.print(F("[STRAFE_CROSS] 过垄后横向对中完成 (+"));

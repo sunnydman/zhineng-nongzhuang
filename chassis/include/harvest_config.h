@@ -28,23 +28,32 @@ static_assert(harvestLaneStationsValid() || (HARVEST_LANE_STATION_COUNT == 1 &&
               HARVEST_LANE_STATIONS[0].startMm == -1 && HARVEST_LANE_STATIONS[0].slowByMm == -1 &&
               HARVEST_LANE_STATIONS[0].endMm == -1), "Invalid or overlapping harvest stations");
 // 比赛全程视觉击打总开关（接入 MS_TRACK_LANE 的第 2~7 垄；第 1 垄/7号沟无果树保持高速直冲）
-// 高准确率策略：慢速稳巡防拖影 -> 见绿果首帧即电磁刹停 -> 3帧静止均值确认 + ±12px 死区精微调到视觉中心 -> 击打 -> 静止复核确认打落(未落自动补打1次)
-constexpr bool HARVEST_FULL_MATCH_ENABLED = true;     // true=全程 L2~L7 自动见绿果刹停对中击打；false=纯巡线
+// 高准确率策略（每垄 2 棵果树，先停在果树中间看 -> 再微调）：
+//   慢速稳巡 -> 见树/果(nearFruit=1)连续 2 帧即慢行进至果树中间并电磁刹停 -> 静止无拖影观察(若正中未见青果再前后 ±55mm 微移扫看) -> 3帧均值确认 + ±12px 精微调对中 -> D35击打 -> 静止复核确认打落(未落自动补打1次) -> 离树清场冷却后找第 2 棵树
+constexpr bool HARVEST_FULL_MATCH_ENABLED = true;     // true=全程 L2~L7 自动每树居中停看微调击打；false=纯巡线
 constexpr uint8_t HARVEST_MATCH_FIRST_LANE = 2;       // 从第 2 垄起开启视觉击打（左侧始终朝上 +Y 面对田垄）
 constexpr int16_t HARVEST_MATCH_CRUISE_PWM = 65;      // L2~L7 视觉在线时的慢稳巡航 (~230 mm/s，无拖影、刹停距 <12mm)
-constexpr int16_t HARVEST_MATCH_NEAR_PWM = 45;        // 看到果树(nearFruit=1)进一步降速 (~160 mm/s，刹停距 <5mm，见绿即停)
+constexpr int16_t HARVEST_MATCH_NEAR_PWM = 45;        // 看到果树(nearFruit=1)降速滑入果树正中 (~160 mm/s，刹停距 <5mm)
+constexpr uint8_t HARVEST_TREE_TRIGGER_FRAMES = 2;    // 连续 2 帧新包见树/果(nearFruit=1)即触发果树居中停看，防漏树
+constexpr float HARVEST_TREE_ADVANCE_FWD_MM = 100.0f; // 正向垄(L3/L5/L7)初见树边后再前进 100mm 停在果树正中 (适配 center_x=185)
+constexpr float HARVEST_TREE_ADVANCE_REV_MM = 130.0f; // 倒车垄(L2/L4/L6)初见树边后再后退 130mm 停在果树正中 (适配 center_x=185)
+constexpr float HARVEST_PEEK_SCAN_STEP_MM = 55.0f;    // 停在果树中间若正中未见青果，静止前后微移 ±55mm 扫看，排除遮挡/偏边后放行全黄树
+constexpr uint32_t HARVEST_PEEK_CENTER_WAIT_MS = 650; // 果树正中静止首看等待时长 (ms)
+constexpr uint32_t HARVEST_PEEK_SIDE_WAIT_MS = 550;   // 前/后微移扫看单侧静止等待时长 (ms)
 constexpr int16_t HARVEST_ALIGN_TOL_PX = 12;          // Mega 端精对中容差 (±12px ≈ ±8.5mm，紧贴视觉中心线 HARVEST_CENTER_X_PX)
 constexpr uint8_t HARVEST_ALIGN_CONFIRM_FRAMES = 3;   // 静止复核需连续 3 帧一致才微调或击打，剔除反光抖动
 constexpr uint8_t HARVEST_ALIGN_MAX_STEPS = 8;        // 单棵树最多允许 8 次微步对中（不求快只求精准居中）
-constexpr float HARVEST_ALIGN_MAX_RANGE_MM = 260.0f;  // 单棵树对中最大允许前后微调范围 (mm)
+constexpr float HARVEST_ALIGN_MAX_RANGE_MM = 280.0f;  // 单棵树对中+扫看最大允许前后微调范围 (mm)
 constexpr int16_t HARVEST_NUDGE_PWM = 42;             // 微步对中速度 (~148 mm/s，平地/毛毯均不打滑且刹停利落)
-constexpr float HARVEST_LOST_BACKTRACK_MM = 45.0f;    // 首停后若因刹停略过画面边缘看不见果，自动逆行进方向回拉 45mm 找回
+constexpr float HARVEST_LOST_BACKTRACK_MM = 45.0f;    // 已见青果后微调若滑出边缘，自动逆行进方向回拉 45mm 找回
 constexpr uint8_t HARVEST_MAX_STRIKES_PER_TREE = 2;   // 击打收回后静止视觉复核：若绿果仍在(或同树有第二颗)自动再对中补打 1 次
 constexpr uint8_t HARVEST_VERIFY_CLEAR_FRAMES = 3;    // 击打后连续 3 帧无绿果即确认已打落，立刻恢复巡线
 constexpr uint32_t HARVEST_VERIFY_TIMEOUT_MS = 900;   // 击打后复核最大等待时长 (ms)
-constexpr float HARVEST_TREE_COOLDOWN_MM = 260.0f;    // 击打完一棵树后走满 260mm 才允许再次触发，防重复打同一棵树
-constexpr float HARVEST_FAIL_COOLDOWN_MM = 180.0f;    // 单次复核超时/跳过后的冷却距离，确保不卡死整场
-constexpr float HARVEST_LANE_ENTRY_GUARD_MM = 150.0f; // 刚进新沟前 150mm 屏蔽触发，确保车身完全进沟
+constexpr float HARVEST_TREE_COOLDOWN_MM = 350.0f;    // 击打完一棵树后最少走 350mm 且离树清场才触发第 2 棵树，防重复停同一棵树
+constexpr float HARVEST_FAIL_COOLDOWN_MM = 280.0f;    // 全黄树/无青果树确认放行后的最少冷却距离 (mm)
+constexpr uint8_t HARVEST_COOLDOWN_CLEAR_FRAMES = 3;  // 冷却结束前需连续 3 帧 nearFruit=0 确认已完全离开上一棵树
+constexpr float HARVEST_COOLDOWN_FORCE_CLEAR_MM = 520.0f; // 即使两树极近未清场，走满 520mm 强制解锁确保不漏第 2 棵树
+constexpr float HARVEST_LANE_ENTRY_GUARD_MM = 130.0f; // 刚进新沟前 130mm 屏蔽触发，确保车身进入田垄区且不遮蔽第 1 棵树
 
 // 比赛单工位接入。0 禁用；填写任务内沟序号（第一条实际为 7 号沟）及从入沟起量的三点。
 constexpr uint8_t HARVEST_MISSION_LANE = 0;

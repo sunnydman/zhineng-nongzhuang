@@ -172,7 +172,11 @@ constexpr uint16_t DEFAULT_FRONT_SLOW_MM =
 constexpr uint16_t DEFAULT_FRONT_STOP_MM =
     155; // 前超声 <=155mm (适配提速滑行 + 纯原地转弯零碰墙)
 constexpr uint16_t DEFAULT_REAR_STOP_MM =
-    135; // 倒车后超声 <=135mm (兼顾偶数沟左端头原地右转90°净空与1号沟回库)
+    160; // 最终倒车回库后超声停机阈值 (mm，配合提前至 720mm 线性减速到 50PWM + 电磁刹停，稳停在 ~120mm 绝不撞左外围栏)
+constexpr uint16_t DEFAULT_REVERSE_SLOW_MM =
+    720; // 最终倒车回库提前线性减速距离 (mm，由 455mm 大幅提前至 720mm)
+constexpr int16_t DEFAULT_RETURN_CREEP_PWM =
+    50; // 最终倒车回库末段蠕行速度 (PWM，约 175 mm/s，大幅降低惯性滑行)
 constexpr uint16_t DEFAULT_SIDE_WALL_MAX_MM =
     240; // 居中 82mm、贴对侧墙 ~137mm（+5%公差约 160mm）；>240mm
          // 判定该侧开阔无墙
@@ -303,7 +307,7 @@ constexpr int16_t DEFAULT_STRAFE_CROSS_PWM =
 constexpr uint16_t DEFAULT_STRAFE_CENTER_MM =
     35; // 平地档：离开垄端面后额外右移对中里程 (mm，恢复实测锁定值 35)
 constexpr uint16_t DEFAULT_STRAFE_MAX_MM =
-    650; // 平地档：横向编码器上限 (mm，恢复实测锁定值 650)
+    580; // 平地档：横向编码器上限 (mm，恢复实测锁定值 650)
 constexpr int16_t DEFAULT_STRAFE_CARPET_PWM =
     135; // 毛毯档：向右平移巡航速度 (PWM，全局速度环调柔后小幅补齐过毯动力)
 constexpr int16_t DEFAULT_STRAFE_CARPET_MIN_PWM =
@@ -324,6 +328,10 @@ constexpr uint16_t DEFAULT_STRAFE_WALL_MM =
     81; // 端头平移跨垄时贴外墙目标 (mm，现场静止实测理想平移位置 F=81mm 居中)
 constexpr uint16_t DEFAULT_STRAFE_END_STOP_MM =
     125; // 进平移端头时的超声停机触发距 (mm，计入双帧确认+电磁刹车约 44mm 后稳停在 ~81mm)
+constexpr uint16_t DEFAULT_STRAFE_BOTTOM_STOP_MM =
+    125; // 末次平移(L6->L7)右侧接近下外围栏停机距 (mm，保持 125mm 安全停机；+1cm 由编码器上限与对中里程承担)
+constexpr uint16_t DEFAULT_LAST_STRAFE_EXTRA_MM =
+    10; // 最后一次跨垄平移(L6->L7)额外加长距离 (+10mm = +1cm，对编码器上限与过垄对中同步生效)
 constexpr float DEFAULT_STRAFE_YAW_KP =
     5.0f; // 平移跨垄专用强航向锁比例 (抑制靠外侧轮速偏快导致的歪头内切撞垄)
 constexpr float DEFAULT_STRAFE_YAW_KD =

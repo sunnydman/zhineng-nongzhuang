@@ -201,7 +201,11 @@ void CorridorTracker::runTracking(uint32_t nowMs, bool forward) {
   const uint16_t fwdSlowMm = (speedOverridePwm_ > params_.basePwm)
                                  ? max(params_.frontSlowMm, DEFAULT_FAST_L_SLOW_MM)
                                  : params_.frontSlowMm;
-  const uint16_t slowMm = forward ? fwdSlowMm : (stopMm + 320U);
+  const bool isReturnRev = !forward && (leadStopOverrideMm_ == 0);
+  const uint16_t revSlowMm = isReturnRev
+                                 ? max(static_cast<uint16_t>(stopMm + 480U), DEFAULT_REVERSE_SLOW_MM)
+                                 : (stopMm + 320U);
+  const uint16_t slowMm = forward ? fwdSlowMm : revSlowMm;
 
   const bool rawEnd = forward && singleLaneRawEnd_;
   if ((rawEnd || (nowMs - trackStartMs_) >= LANE_END_GUARD_MS) && lead.lastUpdateMs != lastLeadUpdateMs_) {
@@ -231,15 +235,16 @@ void CorridorTracker::runTracking(uint32_t nowMs, bool forward) {
     return;
   }
 
-  // 进入减速区后线性降速至 slowPwm，减小停机惯性滑行误差（倒车采用专用稳速，防止高速甩尾画龙）
+  // 进入减速区后线性降速至 endSlowPwm（最终倒车回库提前至 720mm 降到 50PWM 蠕行，杜绝惯性撞左外围栏）
   const int16_t fwdCruise = (speedOverridePwm_ > 0) ? speedOverridePwm_ : params_.basePwm;
   const int16_t cruisePwm = forward ? fwdCruise : min(params_.basePwm, DEFAULT_REVERSE_PWM);
+  const int16_t endSlowPwm = isReturnRev ? min(params_.slowPwm, DEFAULT_RETURN_CREEP_PWM) : params_.slowPwm;
   int16_t speedMag = cruisePwm;
   if (lead.valid && lead.filteredMm < slowMm && slowMm > stopMm) {
     int32_t span = static_cast<int32_t>(slowMm - stopMm);
     int32_t rem = (lead.filteredMm > stopMm) ? static_cast<int32_t>(lead.filteredMm - stopMm) : 0;
     speedMag = static_cast<int16_t>(
-        params_.slowPwm + (static_cast<int32_t>(cruisePwm - params_.slowPwm) * rem) / span);
+        endSlowPwm + (static_cast<int32_t>(cruisePwm - endSlowPwm) * rem) / span);
   }
 
   // --------------------------------------------------------------------------

@@ -53,6 +53,14 @@ class HarvestVision:
                 and (min(w, h) <= long_side * cfg.HARVEST_TREE_MAX_ASPECT
                      or w * h >= cfg.HARVEST_TREE_VERY_LARGE))
 
+    def is_tree_branch(self, blob):
+        """独立 TREE_LAB（B>=20 翠绿枝干）已与青绿果分离，方形树冠枝团也应稳定判为果树，不再因纵横比误报 NO_TREE。"""
+        w, h, pixels = blob[2], blob[3], blob[6]
+        return (contains(self.cfg.HARVEST_TREE_REGION, blob)
+                and w * h >= 800
+                and pixels >= 200
+                and max(w, h) >= 40)
+
     def close_size_ok(self, blob):
         height = self.height(blob)
         if height == "N":
