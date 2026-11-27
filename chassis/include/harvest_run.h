@@ -10,7 +10,9 @@ struct HarvestFrame {
   bool nearFruit = false;
   char target = 'N';  // N=无许可，H=高果，L=低果。
   bool aligned = false;
-  bool stopMode = false;  // HV2：果心对的是停车作业中线。
+  bool stopMode = false;  // HV2/HV3：果心对的是停车作业中线。
+  int16_t errPx = 0;      // HV3：青果中心偏差 (cx - centerX)，>0 前进微调，<0 后退微调。
+  bool hasErr = false;    // HV3：当前帧是否存在有效青果偏差（非 999）。
 };
 
 struct HarvestStation {

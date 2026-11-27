@@ -27,12 +27,14 @@ void MissionController::begin(
     UltrasonicArray* sensors,
     EncoderArray* encoders,
     ImuSerial* imu,
-    CorridorTracker* tracker) {
+    CorridorTracker* tracker,
+    OpenMvManager* openmv) {
   motors_ = motors;
   sensors_ = sensors;
   encoders_ = encoders;
   imu_ = imu;
   tracker_ = tracker;
+  openmv_ = openmv;
   abort();
 }
 
@@ -41,6 +43,7 @@ void MissionController::abort() {
   state_ = MS_IDLE;
   currentLane_ = 0;
   totalLanes_ = 0;
+  carpetCrossUsed_ = 0;
   crossPhase_ = CROSS_SEEK_RIDGE;
   frontStopStreak_ = 0;
   lastFrontMs_ = 0;
@@ -56,12 +59,26 @@ void MissionController::enterState(MissionState next, uint32_t nowMs) {
   stateEnterMs_ = nowMs;
   frontStopStreak_ = 0;
   lastFrontMs_ = 0;
+  strafeCarpetMode_ = false;
   wallPrevErrValid_ = false;
   wallPrevErrMm_ = 0;
   wallLastUpdateMs_ = 0;
   wallFilteredDErr_ = 0.0f;
   smoothSpeedPwm_ = 0.0f;
   lastSpeedRampMs_ = 0;
+}
+
+bool MissionController::isRightCarpetDetected(uint32_t nowMs, bool* camOnline) const {
+  if (openmv_ == nullptr) {
+    if (camOnline != nullptr) *camOnline = false;
+    return false;
+  }
+  const auto& cp = openmv_->port3().carpet();
+  const bool online = cp.received && ((nowMs - cp.rxMs) <= CARPET_CAM_FRESH_MS);
+  if (camOnline != nullptr) {
+    *camOnline = online;
+  }
+  return online && cp.carpet;
 }
 
 int16_t MissionController::rampSpeed(int16_t targetPwm, uint32_t nowMs) {
@@ -176,6 +193,33 @@ void MissionController::startLaneChange(bool turnLeft, uint32_t nowMs) {
   startTurnStep(MS_TURN_1, target, turnLeft, +1, nowMs);
 }
 
+void MissionController::startStrafeCrossTest(uint32_t nowMs) {
+  abort();
+  job_ = JOB_STRAFE_TEST;
+  if (imu_ != nullptr && imu_->isOnline(nowMs)) {
+    imu_->zeroYaw();
+  }
+  nominalHeadingDeg_ = 0.0f;
+
+  // 自动识别当前停在右端头(车头近外墙)还是左端头(车尾近外墙)，空地默认按右端头处理
+  bool atRightEnd = true;
+  if (sensors_ != nullptr) {
+    const auto& f = sensors_->get(US_FRONT);
+    const auto& b = sensors_->get(US_REAR);
+    const uint16_t wallMax = tracker_->params().sideWallMaxMm;
+    const bool rearWall = b.valid && (b.filteredMm <= wallMax);
+    const bool frontWall = f.valid && (f.filteredMm <= wallMax);
+    if (rearWall && !frontWall) {
+      atRightEnd = false;
+    }
+  }
+  currentTurnLeft_ = !atRightEnd;
+  Serial.print(F("[STRAFE_TEST] 启动单次向右平移跨垄测试（自动识别="));
+  Serial.print(atRightEnd ? F("右端头/空地 F贴外墙") : F("左端头 B贴外墙"));
+  Serial.println(F("）"));
+  enterState(MS_SETTLE_BEFORE_CROSS, nowMs);
+}
+
 void MissionController::startSnakeMission(uint8_t totalLanes, bool firstTurnLeft, uint32_t nowMs) {
   abort();
   if (totalLanes == 0) {
@@ -232,6 +276,7 @@ void MissionController::update(uint32_t nowMs) {
     case MS_IDLE:
       return;
 
+#if !CHASSIS_SLIM_ACTIVE
     case MS_DRIVE_DIST:
       if (stepDriveDist(nowMs)) {
         motors_->stopAll();
@@ -335,20 +380,53 @@ void MissionController::update(uint32_t nowMs) {
         enterState(MS_EXIT_TO_TOP, nowMs);
       }
       return;
+#endif
 
     // 阶段 1：启动区出发，沿左通道(+Y)串级限幅直冲至顶围栏(Y=4600)
     case MS_EXIT_TO_TOP:
       if (stepExitToTop(nowMs)) {
-        motors_->stopAll();
+        motors_->brakeAll();
+        sensors_->clearFilters();
         enterState(MS_SETTLE_BEFORE_ENTER, nowMs);
       }
       return;
 
     case MS_SETTLE_BEFORE_ENTER:
-      motors_->stopAll();
+      if ((nowMs - stateEnterMs_) < 60UL) {
+        motors_->brakeAll();
+      } else {
+        motors_->stopAll();
+      }
+      if ((nowMs - stateEnterMs_) >= params_.settleMs && sensors_->allSampledOnce()) {
+        motors_->stopAll();
+        crossTotalStartDistMm_ = (encoders_ != nullptr) ? encoders_->strafeDistanceMm() : 0.0f;
+        Serial.print(F("[MISSION] L0 末端右移拉开左墙 (目标 L>="));
+        Serial.print(DEFAULT_P1_SPIN_LEFT_MM);
+        Serial.print(F("mm, 上限 "));
+        Serial.print(DEFAULT_P1_SHIFT_MAX_MM);
+        Serial.println(F("mm)"));
+        enterState(MS_P1_SHIFT_RIGHT, nowMs);
+      }
+      return;
+
+    // 阶段 1B：L0 末端单向向右微平移拉开左墙，防止自旋右转 90° 时左端碰墙
+    case MS_P1_SHIFT_RIGHT:
+      if (stepP1ShiftRight(nowMs)) {
+        motors_->brakeAll();
+        enterState(MS_SETTLE_BEFORE_TURN_ENTER, nowMs);
+      }
+      return;
+
+    case MS_SETTLE_BEFORE_TURN_ENTER:
+      if ((nowMs - stateEnterMs_) < 60UL) {
+        motors_->brakeAll();
+      } else {
+        motors_->stopAll();
+      }
       if ((nowMs - stateEnterMs_) >= params_.settleMs) {
+        motors_->stopAll();
         nominalHeadingDeg_ = ImuSerial::wrapAngleDeg(nominalHeadingDeg_ - 90.0f);
-        startTurnStep(MS_TURN_ENTER_FIRST, nominalHeadingDeg_, false, +1, nowMs);
+        startTurnStep(MS_TURN_ENTER_FIRST, nominalHeadingDeg_, false, 0, nowMs);
       }
       return;
 
@@ -374,8 +452,12 @@ void MissionController::update(uint32_t nowMs) {
         } else {
           tracker_->startForward(nowMs);
         }
-        // 仅第 1 垄(7号沟)末端左侧贴上方围栏使用独立目标，其他垄自动恢复通用 singleWallMm
+        // 第一个 L 型第 2 边（第 1 垄/7 号沟，无果树）：独立高速巡航 + 左侧贴上方围栏居中目标
+        tracker_->setSpeedOverridePwm(DEFAULT_FAST_L_PWM);
         tracker_->setSingleWallOverrideMm(DEFAULT_LANE1_LEFT_WALL_MM);
+        if (CROSS_BY_STRAFE && KEEP_HEADING_NO_UTURN && currentLane_ < totalLanes_) {
+          tracker_->setLeadStopOverrideMm(DEFAULT_STRAFE_END_STOP_MM);
+        }
         enterState(MS_TRACK_LANE, nowMs);
       }
       return;
@@ -404,14 +486,23 @@ void MissionController::update(uint32_t nowMs) {
           abort();
           return;
         }
-        Serial.print(F("[MISSION] 第 "));
-        Serial.print(currentLane_);
-        Serial.println(F(" 垄到端头 -> 准备弧线换垄"));
-        motors_->stopAll();
-        enterState(MS_SETTLE_BEFORE_TURN1, nowMs);
+        motors_->brakeAll();
+        if (CROSS_BY_STRAFE && KEEP_HEADING_NO_UTURN && job_ != JOB_LANE_CHANGE) {
+          Serial.print(F("[MISSION] 第 "));
+          Serial.print(currentLane_);
+          Serial.println(F(" 垄到端头 -> 电磁刹停并锁死航向准备向右平移跨垄（零转弯防撞墙）"));
+          sensors_->clearFilters();
+          enterState(MS_SETTLE_BEFORE_CROSS, nowMs);
+        } else {
+          Serial.print(F("[MISSION] 第 "));
+          Serial.print(currentLane_);
+          Serial.println(F(" 垄到端头 -> 准备弧线换垄"));
+          enterState(MS_SETTLE_BEFORE_TURN1, nowMs);
+        }
       }
       return;
 
+#if !CHASSIS_SLIM_ACTIVE
     case MS_SETTLE_BEFORE_TURN1:
       motors_->stopAll();
       if ((nowMs - stateEnterMs_) >= params_.settleMs) {
@@ -435,32 +526,98 @@ void MissionController::update(uint32_t nowMs) {
         enterState(MS_SETTLE_BEFORE_CROSS, nowMs);
       }
       return;
+#endif
 
-    case MS_SETTLE_BEFORE_CROSS:
-      motors_->stopAll();
-      if ((nowMs - stateEnterMs_) >= params_.settleMs && sensors_->allSampledOnce()) {
+    case MS_SETTLE_BEFORE_CROSS: {
+      if ((nowMs - stateEnterMs_) < 60UL) {
+        motors_->brakeAll();
+      } else {
+        motors_->stopAll();
+      }
+      const bool useStrafePre = CROSS_BY_STRAFE && KEEP_HEADING_NO_UTURN && job_ != JOB_LANE_CHANGE;
+      // 仅在刚要平移前且尚未用满 2 块毛毯时，多稳停到 180ms 等右侧 OpenMV 拍满端头静止新帧，绝不误用沟内行进时的旧帧
+      const uint32_t crossSettleMs =
+          (useStrafePre && carpetCrossUsed_ < CARPET_MAX_TRIGGERS)
+              ? max(static_cast<uint32_t>(params_.settleMs), 180UL)
+              : static_cast<uint32_t>(params_.settleMs);
+      if ((nowMs - stateEnterMs_) >= crossSettleMs && sensors_->allSampledOnce()) {
+        motors_->stopAll();
         crossPhase_ = CROSS_SEEK_RIDGE;
         crossEdgeStreak_ = 0;
         crossLastInnerMs_ = 0;
         crossCenterStartMs_ = 0;
-        crossTotalStartDistMm_ = (encoders_ != nullptr) ? encoders_->avgDistanceMm() : 0.0f;
+        const bool useStrafe = useStrafePre;
+        crossTotalStartDistMm_ = (encoders_ != nullptr)
+            ? (useStrafe ? encoders_->strafeDistanceMm() : encoders_->avgDistanceMm())
+            : 0.0f;
         crossCenterStartDistMm_ = crossTotalStartDistMm_;
-        Serial.print(F("[MISSION] 开始跨垄（内侧扫垄 + 编码器 "));
-        Serial.print(params_.crossCenterMm);
-        Serial.print(F("mm 对中 / "));
-        Serial.print(params_.crossMaxDistMm);
-        Serial.println(F("mm 兜底）"));
+        bool startCarpet = false;
+        if (useStrafe) {
+          bool camOnline = false;
+          const bool freshAtEnd =
+              (openmv_ != nullptr) && openmv_->port3().carpet().received &&
+              (openmv_->port3().carpet().rxMs >= stateEnterMs_ + 100UL);
+          if (carpetCrossUsed_ < CARPET_MAX_TRIGGERS && freshAtEnd) {
+            startCarpet = isRightCarpetDetected(nowMs, &camOnline);
+          } else {
+            isRightCarpetDetected(nowMs, &camOnline);
+          }
+          Serial.print(F("[MISSION] 开始向右平移跨垄 ["));
+          Serial.print(startCarpet ? F("毛毯档-OpenMV")
+                                   : (carpetCrossUsed_ >= CARPET_MAX_TRIGGERS
+                                          ? F("平地档-已用满2毯")
+                                          : (camOnline ? F("平地档-OpenMV") : F("平地档-无右相机兜底"))));
+          Serial.print(F("]（外墙="));
+          Serial.print(DEFAULT_STRAFE_WALL_MM);
+          Serial.print(F("mm, 对中+"));
+          Serial.print(startCarpet ? DEFAULT_STRAFE_CARPET_CENTER_MM : DEFAULT_STRAFE_CENTER_MM);
+          Serial.print(F("mm / 上限 "));
+          Serial.print(startCarpet ? DEFAULT_STRAFE_CARPET_MAX_MM : DEFAULT_STRAFE_MAX_MM);
+          Serial.println(F("mm）"));
+        } else {
+          Serial.print(F("[MISSION] 开始跨垄（内侧扫垄 + 编码器 "));
+          Serial.print(params_.crossCenterMm);
+          Serial.print(F("mm 对中 / "));
+          Serial.print(params_.crossMaxDistMm);
+          Serial.println(F("mm 兜底）"));
+        }
         enterState(MS_CROSS_RIDGE, nowMs);
+        strafeCarpetMode_ = startCarpet;
       }
       return;
+    }
 
-    case MS_CROSS_RIDGE:
-      if (stepCrossRidge(nowMs)) {
-        motors_->stopAll();
-        enterState(MS_SETTLE_BEFORE_TURN2, nowMs);
+    case MS_CROSS_RIDGE: {
+#if CHASSIS_SLIM_ACTIVE
+      if (stepCrossStrafe(nowMs)) {
+        if (strafeCarpetMode_ && carpetCrossUsed_ < 255) {
+          carpetCrossUsed_++;
+        }
+        motors_->brakeAll();
+        sensors_->clearFilters();
+        enterState(MS_SETTLE_AFTER_TURN2, nowMs);
       }
       return;
+#else
+      const bool useStrafe = CROSS_BY_STRAFE && KEEP_HEADING_NO_UTURN && job_ != JOB_LANE_CHANGE;
+      if (useStrafe ? stepCrossStrafe(nowMs) : stepCrossRidge(nowMs)) {
+        if (useStrafe) {
+          if (strafeCarpetMode_ && carpetCrossUsed_ < 255) {
+            carpetCrossUsed_++;
+          }
+          motors_->brakeAll();
+          sensors_->clearFilters();
+          enterState(MS_SETTLE_AFTER_TURN2, nowMs);
+        } else {
+          motors_->stopAll();
+          enterState(MS_SETTLE_BEFORE_TURN2, nowMs);
+        }
+      }
+      return;
+#endif
+    }
 
+#if !CHASSIS_SLIM_ACTIVE
     case MS_SETTLE_BEFORE_TURN2:
       motors_->stopAll();
       if ((nowMs - stateEnterMs_) >= params_.settleMs) {
@@ -479,12 +636,27 @@ void MissionController::update(uint32_t nowMs) {
         enterState(MS_SETTLE_AFTER_TURN2, nowMs);
       }
       return;
+#endif
 
     case MS_SETTLE_AFTER_TURN2:
-      motors_->stopAll();
+      if ((nowMs - stateEnterMs_) < 60UL) {
+        motors_->brakeAll();
+      } else {
+        motors_->stopAll();
+      }
       if ((nowMs - stateEnterMs_) >= params_.settleMs && sensors_->allSampledOnce()) {
+        motors_->stopAll();
         if (job_ == JOB_LANE_CHANGE) {
           Serial.println(F("[MISSION] 单次 U 形换垄完成"));
+          abort();
+          return;
+        }
+        if (job_ == JOB_STRAFE_TEST) {
+          Serial.print(F("[STRAFE_TEST] 单次平移跨垄完成，编码器横向总距="));
+          if (encoders_ != nullptr) {
+            Serial.print(encoders_->strafeDistanceMm() - crossTotalStartDistMm_, 1);
+          }
+          Serial.println(F(" mm -> 已停稳"));
           abort();
           return;
         }
@@ -508,6 +680,10 @@ void MissionController::update(uint32_t nowMs) {
           } else {
             tracker_->startForward(nowMs);
           }
+        }
+        if (CROSS_BY_STRAFE && KEEP_HEADING_NO_UTURN && job_ != JOB_LANE_CHANGE &&
+            currentLane_ < totalLanes_) {
+          tracker_->setLeadStopOverrideMm(DEFAULT_STRAFE_END_STOP_MM);
         }
         enterState(MS_TRACK_LANE, nowMs);
       }
@@ -573,9 +749,13 @@ void MissionController::update(uint32_t nowMs) {
         abort();
       }
       return;
+
+    default:
+      return;
   }
 }
 
+#if !CHASSIS_SLIM_ACTIVE
 bool MissionController::stepDriveDist(uint32_t nowMs) {
   const bool forward = (driveTargetMm_ > 0);
   const float targetAbs = fabs(static_cast<float>(driveTargetMm_));
@@ -674,6 +854,7 @@ bool MissionController::stepAlignStart(uint32_t nowMs) {
   motors_->setMecanum(0, strafe, yawTurn);
   return false;
 }
+#endif
 
 bool MissionController::stepExitToTop(uint32_t nowMs) {
   const auto& front = sensors_->get(US_FRONT);
@@ -727,21 +908,24 @@ bool MissionController::stepExitToTop(uint32_t nowMs) {
     wallFilteredDErr_ = 0.0f;
   }
 
-  int16_t speed = tp.basePwm;
-  // 取消硬切 220mm 阶跃限速（消除启动后突然加速现象）；仅出库初段偏差明显过大时温和降速并走统一斜坡过渡
+  const int16_t exitCruise = max(tp.basePwm, DEFAULT_FAST_L_PWM);
+  const uint16_t exitSlowMm = max(tp.frontSlowMm, DEFAULT_FAST_L_SLOW_MM);
+  int16_t speed = exitCruise;
+  // 出库初段改用连续平滑降速（去掉 abs(err)>=28 的硬切阶跃，彻底消除起步一顿一顿）
   if (encoders_ != nullptr && leftValid) {
     float movedMm = encoders_->avgDistanceMm() - exitStartDistMm_;
-    if (movedMm < static_cast<float>(EXIT_CALM_DIST_MM) && abs(err) >= 28) {
-      speed = min(speed, EXIT_CALM_PWM);
+    if (movedMm < static_cast<float>(EXIT_CALM_DIST_MM) && abs(err) > 25) {
+      int16_t drop = constrain((abs(err) - 25) * 3, 0, max(0, exitCruise - EXIT_CALM_PWM));
+      speed = min(speed, static_cast<int16_t>(exitCruise - drop));
     }
   }
-  if (front.valid && front.filteredMm < tp.frontSlowMm && tp.frontSlowMm > tp.frontStopMm) {
-    int32_t span = static_cast<int32_t>(tp.frontSlowMm - tp.frontStopMm);
+  if (front.valid && front.filteredMm < exitSlowMm && exitSlowMm > tp.frontStopMm) {
+    int32_t span = static_cast<int32_t>(exitSlowMm - tp.frontStopMm);
     int32_t rem = (front.filteredMm > tp.frontStopMm)
                       ? static_cast<int32_t>(front.filteredMm - tp.frontStopMm)
                       : 0;
     int16_t decelSpd = static_cast<int16_t>(
-        tp.slowPwm + (static_cast<int32_t>(tp.basePwm - tp.slowPwm) * rem) / span);
+        tp.slowPwm + (static_cast<int32_t>(exitCruise - tp.slowPwm) * rem) / span);
     speed = min(speed, decelSpd);
   }
   speed = rampSpeed(speed, nowMs);
@@ -763,8 +947,9 @@ bool MissionController::stepExitToTop(uint32_t nowMs) {
     }
     float desiredYaw = ImuSerial::wrapAngleDeg(nominalHeadingDeg_ + yawOff);
     float yawErr = ImuSerial::wrapAngleDeg(desiredYaw - imu_->yawDeg());
+    int16_t turnLim = min(tp.maxSteerPwm, static_cast<int16_t>((speed * 3) / 4));
     int16_t cmdTurn = constrain(
-        -static_cast<int16_t>(tp.kpYawHold * yawErr), -tp.maxSteerPwm, tp.maxSteerPwm);
+        -static_cast<int16_t>(tp.kpYawHold * yawErr), -turnLim, turnLim);
     motors_->setMecanum(speed, strafe, cmdTurn);
   } else {
     int16_t usTurn = 0;
@@ -945,6 +1130,219 @@ bool MissionController::stepTurn(uint32_t nowMs) {
   return false;
 }
 
+bool MissionController::stepP1ShiftRight(uint32_t nowMs) {
+  const uint32_t elapsed = nowMs - stateEnterMs_;
+  const float shiftedMm =
+      (encoders_ != nullptr) ? (encoders_->strafeDistanceMm() - crossTotalStartDistMm_) : 0.0f;
+  const auto& left = sensors_->get(US_LEFT);
+  const auto& tp = tracker_->params();
+
+  if (left.valid && left.filteredMm >= DEFAULT_P1_SPIN_LEFT_MM && left.filteredMm <= tp.sideWallMaxMm) {
+    Serial.print(F("[P1_SHIFT] 左距到位 L="));
+    Serial.print(left.filteredMm);
+    Serial.print(F("mm (右移 "));
+    Serial.print(shiftedMm, 1);
+    Serial.println(F("mm) -> 准备右转 90°"));
+    return true;
+  }
+  if (shiftedMm >= static_cast<float>(DEFAULT_P1_SHIFT_MAX_MM)) {
+    Serial.print(F("[P1_SHIFT] 达到右移上限 ("));
+    Serial.print(shiftedMm, 1);
+    Serial.println(F("mm) -> 准备右转 90°"));
+    return true;
+  }
+  if (elapsed >= DEFAULT_P1_SHIFT_MAX_MS) {
+    Serial.println(F("[P1_SHIFT] 右移超时 -> 准备右转 90°"));
+    return true;
+  }
+
+  int16_t cmdTurn = 0;
+  if (imu_ != nullptr && imu_->isOnline(nowMs)) {
+    float yawErr = ImuSerial::wrapAngleDeg(nominalHeadingDeg_ - imu_->yawDeg());
+    cmdTurn = constrain(-static_cast<int16_t>(tp.kpYawHold * yawErr), -35, 35);
+  }
+  motors_->setMecanum(0, DEFAULT_P1_SHIFT_PWM, cmdTurn);
+  return false;
+}
+
+bool MissionController::stepCrossStrafe(uint32_t nowMs) {
+  const uint32_t elapsed = nowMs - stateEnterMs_;
+
+  // 安全保护 1：向右平移方向（US_RIGHT）接近下外围栏时立刻停住
+  const auto& rightUs = sensors_->get(US_RIGHT);
+  if (rightUs.lastUpdateMs != lastFrontMs_) {
+    lastFrontMs_ = rightUs.lastUpdateMs;
+    if (rightUs.valid && rightUs.filteredMm <= 125U) {
+      frontStopStreak_++;
+    } else {
+      frontStopStreak_ = 0;
+    }
+  }
+  if (frontStopStreak_ >= END_STOP_CONFIRM_COUNT) {
+    Serial.print(F("[STRAFE_CROSS] 右侧接近下围栏 ("));
+    Serial.print(rightUs.filteredMm);
+    Serial.println(F(" mm) -> 结束平移跨垄"));
+    return true;
+  }
+
+  const float totalStrafeMm =
+      (encoders_ != nullptr) ? (encoders_->strafeDistanceMm() - crossTotalStartDistMm_) : 0.0f;
+
+  // 毛毯模式判定：仅在未用满 2 块毛毯名额、且处于起步前 220mm 窗口内允许切毛毯档（绝不因后段提前看到“下下垄”毛毯干扰平地垄）
+  bool carpetCamOnline = false;
+  const bool camSeesCarpet = isRightCarpetDetected(nowMs, &carpetCamOnline);
+  const bool canTriggerCarpet = (carpetCrossUsed_ < CARPET_MAX_TRIGGERS);
+  if (canTriggerCarpet && !strafeCarpetMode_ && camSeesCarpet &&
+      totalStrafeMm <= static_cast<float>(CARPET_DETECT_WINDOW_MM)) {
+    strafeCarpetMode_ = true;
+    Serial.print(F("[STRAFE_CROSS] 右侧 OpenMV 识别到第 "));
+    Serial.print(carpetCrossUsed_ + 1);
+    Serial.println(F("/2 块毛毯 -> 切换毛毯档(加力+755mm)"));
+  }
+  float measStrafeMmS = 999.0f;
+  if (encoders_ != nullptr) {
+    float rawStrafeMmS =
+        (encoders_->speedMmPerSec(WHEEL_FL) - encoders_->speedMmPerSec(WHEEL_RL) -
+         encoders_->speedMmPerSec(WHEEL_FR) + encoders_->speedMmPerSec(WHEEL_RR)) *
+        0.25f;
+    measStrafeMmS = (MECANUM_STRAFE_INVERT ? -rawStrafeMmS : rawStrafeMmS) * MECANUM_STRAFE_SCALE;
+    if (canTriggerCarpet && !carpetCamOnline && !strafeCarpetMode_ && elapsed >= 260UL &&
+        measStrafeMmS < 160.0f) {
+      strafeCarpetMode_ = true;
+      Serial.println(F("[STRAFE_CROSS] 右相机离线且检测到掉速卡毯 -> 自动切毛毯档(加力+755mm)"));
+    }
+  }
+  const uint16_t maxStrafeMm =
+      strafeCarpetMode_ ? DEFAULT_STRAFE_CARPET_MAX_MM : DEFAULT_STRAFE_MAX_MM;
+
+  // 安全保护 2：横向编码器总里程硬兜底（平地 690mm / 毛毯 755mm）
+  if (encoders_ != nullptr) {
+    if (totalStrafeMm >= static_cast<float>(maxStrafeMm)) {
+      Serial.print(F("[STRAFE_CROSS] 达到横向编码器上限 ["));
+      Serial.print(strafeCarpetMode_ ? F("毛毯") : F("平地"));
+      Serial.print(F("] ("));
+      Serial.print(totalStrafeMm, 1);
+      Serial.println(F(" mm) -> 进新沟"));
+      return true;
+    }
+  }
+
+  // 安全保护 3：最大超时保护
+  if (elapsed >= params_.crossMaxMs) {
+    Serial.println(F("[WARN] 平移跨垄超时 -> 结束跨垄"));
+    return true;
+  }
+
+  // 车身航向恒锁 -90°(朝右外围栏 +X)：
+  //   右端头(奇数沟结束, !currentTurnLeft_): outer=US_FRONT(贴右外围栏), inner=US_REAR(扫田垄端面)
+  //   左端头(偶数沟结束,  currentTurnLeft_): outer=US_REAR(贴左外围栏),  inner=US_FRONT(扫田垄端面)
+  const bool atRightEnd = !currentTurnLeft_;
+  const auto& outer = sensors_->get(atRightEnd ? US_FRONT : US_REAR);
+  const auto& inner = sensors_->get(atRightEnd ? US_REAR : US_FRONT);
+  const auto& tp = tracker_->params();
+
+  // 1. 保持贴近端头外围栏（70mm，外侧保险杠留 ~47mm、内侧离垄尖留 ~63mm）+ 强 PD 航向锁直防歪头内切撞垄
+  int16_t cmdFwd = 0;
+  if (outer.valid && outer.filteredMm <= tp.sideWallMaxMm) {
+    int16_t outErr = static_cast<int16_t>(outer.filteredMm) - static_cast<int16_t>(DEFAULT_STRAFE_WALL_MM);
+    if (abs(outErr) > tp.errDeadbandMm) {
+      // outErr > 0 表示车向内偏（朝田垄方向漂移），加强拉回外墙力度；outErr < 0 表示靠外墙略近，柔和退让防推向田垄
+      int16_t rawFwd = (outErr > 0)
+                           ? constrain(static_cast<int16_t>(1.4f * static_cast<float>(outErr)), 0, 55)
+                           : constrain(static_cast<int16_t>(0.9f * static_cast<float>(outErr)), -30, 0);
+      cmdFwd = atRightEnd ? rawFwd : -rawFwd;
+    }
+  }
+  int16_t cmdTurn = 0;
+  if (imu_ != nullptr && imu_->isOnline(nowMs)) {
+    float yawErr = ImuSerial::wrapAngleDeg(nominalHeadingDeg_ - imu_->yawDeg());
+    float rawTurn = -DEFAULT_STRAFE_YAW_KP * yawErr + DEFAULT_STRAFE_YAW_KD * imu_->gyroZDegPerSec();
+    cmdTurn = constrain(static_cast<int16_t>(rawTurn), -65, 65);
+  }
+  const int16_t cruisePwm =
+      strafeCarpetMode_ ? DEFAULT_STRAFE_CARPET_PWM : DEFAULT_STRAFE_CROSS_PWM;
+  const int16_t minPwm =
+      strafeCarpetMode_ ? DEFAULT_STRAFE_CARPET_MIN_PWM : tp.slowPwm;
+  const int32_t decelSpanMm = strafeCarpetMode_ ? 140L : 180L;
+
+  int16_t targetStrafePwm = cruisePwm;
+  if (encoders_ != nullptr) {
+    float remMm = static_cast<float>(maxStrafeMm) -
+                  (encoders_->strafeDistanceMm() - crossTotalStartDistMm_);
+    if (remMm < static_cast<float>(decelSpanMm)) {
+      int32_t r = max(0L, static_cast<int32_t>(remMm));
+      targetStrafePwm = static_cast<int16_t>(
+          minPwm + (static_cast<int32_t>(cruisePwm - minPwm) * r) / decelSpanMm);
+    }
+    // 毛毯档遇阻增扭：起步 260ms 后若实测横向速度掉到 <160 mm/s，自动叠加 +35 PWM 冲过 5.5mm 地毯边
+    if (strafeCarpetMode_ && elapsed >= 260UL && measStrafeMmS < 160.0f) {
+      targetStrafePwm = static_cast<int16_t>(targetStrafePwm + DEFAULT_STRAFE_STALL_BOOST_PWM);
+    }
+  }
+  int16_t strafeSpd = rampSpeed(targetStrafePwm, nowMs);
+  motors_->setMecanum(cmdFwd, strafeSpd, cmdTurn);
+
+  // 2. 内侧超声扫垄边沿状态机：SEEK_RIDGE -> PASS_RIDGE -> CENTER_ADVANCE
+  if (crossPhase_ == CROSS_CENTER_ADVANCE) {
+    if (encoders_ != nullptr) {
+      const uint16_t centerTargetMm =
+          strafeCarpetMode_ ? DEFAULT_STRAFE_CARPET_CENTER_MM : DEFAULT_STRAFE_CENTER_MM;
+      float movedMm = encoders_->strafeDistanceMm() - crossCenterStartDistMm_;
+      if (movedMm >= static_cast<float>(centerTargetMm)) {
+        Serial.print(F("[STRAFE_CROSS] 过垄后横向对中完成 (+"));
+        Serial.print(movedMm, 1);
+        Serial.println(F(" mm) -> 直接进入下一垄"));
+        return true;
+      }
+    }
+    if ((nowMs - crossCenterStartMs_) >= params_.crossCenterMs) {
+      Serial.println(F("[STRAFE_CROSS] 横向对中超时 -> 结束跨垄"));
+      return true;
+    }
+    return false;
+  }
+
+  if (elapsed < params_.crossMinMs) {
+    return false;
+  }
+  if (inner.lastUpdateMs == crossLastInnerMs_) {
+    return false;
+  }
+  crossLastInnerMs_ = inner.lastUpdateMs;
+
+  const bool seesRidge = inner.valid && (inner.filteredMm <= params_.crossRidgeMaxMm);
+  const bool seesOpen = (!inner.valid) || (inner.filteredMm >= params_.crossOpenMinMm);
+
+  if (crossPhase_ == CROSS_SEEK_RIDGE) {
+    if (seesRidge) {
+      crossEdgeStreak_++;
+      if (crossEdgeStreak_ >= params_.crossDebounceCnt) {
+        crossPhase_ = CROSS_PASS_RIDGE;
+        crossEdgeStreak_ = 0;
+        Serial.print(F("[STRAFE_CROSS] 扫到田垄端面 ("));
+        Serial.print(inner.filteredMm);
+        Serial.println(F(" mm)"));
+      }
+    } else {
+      crossEdgeStreak_ = 0;
+    }
+  } else if (crossPhase_ == CROSS_PASS_RIDGE) {
+    if (seesOpen) {
+      crossEdgeStreak_++;
+      if (!inner.valid || crossEdgeStreak_ >= params_.crossDebounceCnt) {
+        crossPhase_ = CROSS_CENTER_ADVANCE;
+        crossCenterStartMs_ = nowMs;
+        crossCenterStartDistMm_ = (encoders_ != nullptr) ? encoders_->strafeDistanceMm() : 0.0f;
+        Serial.println(F("[STRAFE_CROSS] 离开垄面到达新沟口 -> 启动横向编码器对中"));
+      }
+    } else {
+      crossEdgeStreak_ = 0;
+    }
+  }
+  return false;
+}
+
+#if !CHASSIS_SLIM_ACTIVE
 bool MissionController::stepCrossRidge(uint32_t nowMs) {
   const uint32_t elapsed = nowMs - stateEnterMs_;
 
@@ -1087,6 +1485,7 @@ bool MissionController::stepCrossRidge(uint32_t nowMs) {
 
   return false;
 }
+#endif
 
 const char* MissionController::stateName(MissionState s) {
   switch (s) {
@@ -1100,6 +1499,8 @@ const char* MissionController::stateName(MissionState s) {
     case MS_ALIGN_START:          return "ALIGN";
     case MS_EXIT_TO_TOP:          return "EXIT";
     case MS_SETTLE_BEFORE_ENTER:  return "PRE_EN";
+    case MS_P1_SHIFT_RIGHT:       return "P1_SHF";
+    case MS_SETTLE_BEFORE_TURN_ENTER: return "PRE_TN";
     case MS_TURN_ENTER_FIRST:     return "TURN_EN";
     case MS_SETTLE_AFTER_ENTER:   return "POST_EN";
     case MS_TRACK_LANE:           return "LANE";

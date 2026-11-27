@@ -108,16 +108,27 @@ constexpr uint8_t US_STALE_LIMIT = 3; // 连续无效 3 次后清空滤波并标
 //      根击打杆） 3 = 上电脱机循环测试舵机（底盘轮子全程停机，拔掉 USB
 //      放心拿万用表调 6V 供电） 4 =
 //      上电倒计时后自动跑【单垄居中循迹，到端头停稳】（放进任意垄沟首测居中与停距）
+//      7 = 上电倒计时后自动跑【单次向右平移跨垄并刹停】（专用于现场实测平地/毛毯单次平移距离）
 // ============================================================================
+// 精简比赛固件开关：1 = 只保留最终 7 垄巡线（双超声居中+平地/毛毯平移）与 L2~L7 视觉击打及基础串口，大幅缩小体积加快烧录；0 = 完整调试固件
+#define MATCH_SLIM_BUILD 1
+#if MATCH_SLIM_BUILD && !defined(HARVEST_STOP_LANE_AUTOSTART) && !defined(HARVEST_SINGLE_LANE_AUTOSTART)
+#define CHASSIS_SLIM_ACTIVE 1
+#else
+#define CHASSIS_SLIM_ACTIVE 0
+#endif
+
 constexpr uint8_t AUTO_START_MODE =
-    0; // 停靠初版上电待机，单沟验收使用 G。
+    2; // 模式 2：上电 3 秒先收回 D35(150°)，再自动跑完整 7 垄不掉头巡线+视觉击打并回库（烧录前务必关 12V！）
 constexpr uint16_t AUTO_START_DELAY_MS = 3000; // 上电发车倒计时 (ms)
 constexpr uint8_t AUTO_START_LANES =
     7; // 模式 2（全程比赛）遍历垄沟数（专本组为 7 条沟）
 constexpr bool KEEP_HEADING_NO_UTURN =
-    true; // true=进沟后永不180°掉头(前进/倒车交替,端头统一右转->跨垄->左转); false=传统U弯掉头
+    true; // true=进沟后永不180°掉头(前进/倒车交替,车身左侧始终朝同一方向); false=传统U弯掉头
+constexpr bool CROSS_BY_STRAFE =
+    true; // true=端头无毛毯区不转弯,锁死-90°直接向右麦轮平移跨垄(彻底消除410mm对角线撞墙); false=右转90°->直行->左转90°
 constexpr uint8_t AUTO_SERVO_TEST_PIN =
-    33; // 模式 3 自动循环测试的舵机引脚 (32 / 33 / 34)
+    35; // 模式 3 自动循环测试的舵机引脚（当前左上工作舵机接 D35）
 
 // 模式 1（上电自动 L 形测试）参数：后续可直接在这里改距离和左右转方向
 constexpr int16_t AUTO_LTEST_LEG1_MM = 800;  // 第 1 段直行距离 (mm)
@@ -140,16 +151,20 @@ constexpr uint16_t BTN_START_DELAY_MS = 1500;
 //    适配新动力总成：JGB37-520 12V 333RPM (1:30) + 75mm 麦轮，VelPID 满幅 900
 //    mm/s (3.53 mm/s per PWM)
 // ============================================================================
+constexpr int16_t DEFAULT_FAST_L_PWM =
+    210; // 第一个 L 型（出库直冲顶围栏 + 第 1 垄 7 号沟，无果树）专属提速指令 (VelPID 约 741 mm/s)
+constexpr uint16_t DEFAULT_FAST_L_SLOW_MM =
+    700; // 第一个 L 型高速段提前至 700mm 线性平顺减速，防端头过冲
 constexpr int16_t DEFAULT_BASE_PWM =
-    170; // 高速巡航指令 (VelPID 下约 600 mm/s ≈ 0.60 m/s，保留充足纠偏余量)
+    170; // 后续 2~7 垄正向巡航指令 (VelPID 下约 600 mm/s ≈ 0.60 m/s，保留充足纠偏余量)
 constexpr int16_t DEFAULT_REVERSE_PWM =
     130; // 倒车过沟与回库专用速度 (约 459 mm/s，IMU 强锁直稳过毛毯)
 constexpr int16_t DEFAULT_SLOW_PWM =
     75; // 接近端头或开阔区降速指令 (约 265 mm/s，平顺刹停)
 constexpr uint16_t DRIVE_SOFT_START_MS = 180; // 兼容保留：起步斜坡参考时长 (ms)
-constexpr int16_t DRIVE_SOFT_START_PWM = 50;  // 平滑起步初始速度指令 (PWM)
+constexpr int16_t DRIVE_SOFT_START_PWM = 75;  // 平滑起步初始速度指令 (PWM，一步越过静摩擦死区防喘振)
 constexpr float SPEED_ACCEL_PWM_PER_SEC =
-    260.0f; // 统一平滑加速斜率 (PWM/s，50->170 约 0.46s，丝滑无蹿车)
+    340.0f; // 统一平滑加速斜率 (PWM/s，75->210 约 0.40s，连贯丝滑无顿挫)
 constexpr float SPEED_DECEL_PWM_PER_SEC =
     380.0f; // 统一平滑减速斜率 (PWM/s，兼顾端头安全刹车与柔和手感)
 constexpr uint16_t DEFAULT_FRONT_SLOW_MM =
@@ -162,9 +177,9 @@ constexpr uint16_t DEFAULT_SIDE_WALL_MAX_MM =
     240; // 居中 82mm、贴对侧墙 ~137mm（+5%公差约 160mm）；>240mm
          // 判定该侧开阔无墙
 constexpr uint16_t DEFAULT_SINGLE_WALL_MM =
-    96; // 400mm 通道通用单侧贴墙目标 (mm，短垄缺口与其他沟使用)
+    100; // 400mm 通道通用单侧贴墙居中目标 (mm，按实测 3~7 垄均值 L+R≈199mm 标定为 100mm，与双墙居中无缝衔接)
 constexpr uint16_t DEFAULT_LANE1_LEFT_WALL_MM =
-    106; // 仅第 1 垄(7号沟)到末端左侧单壁贴上方围栏目标 (mm，小幅调大 +10mm)
+    100; // 第 1 垄(7号沟)左侧单壁贴上方围栏居中目标 (mm，按 7 号沟实测 L=104/R=97 标定为 100mm)
 constexpr int16_t DEFAULT_ERR_DEADBAND_MM = 5; // 横向居中死区 (±5mm)
 constexpr float DEFAULT_KP_CENTER = 0.30f; // 侧向超声控距比例 (IMU 离线备用)
 constexpr float DEFAULT_KD_CENTER = 0.08f; // 侧向超声控距微分阻尼，防画龙
@@ -173,6 +188,7 @@ constexpr int16_t DEFAULT_MAX_STEER_PWM =
 // 麦轮横移方向开关（顶视 X / 底视 O 麦轮默认 false：strafe > 0 向右平移；若实测
 // ST 90 向左移则改为 true）
 constexpr bool MECANUM_STRAFE_INVERT = false;
+constexpr float MECANUM_STRAFE_SCALE = 0.92f; // 麦轮横向平移编码器里程标定系数(光滑地面实测)
 
 // 融合方案（方案1 串级限幅 + 方案2 麦轮横移）：
 //   1) 发车前原地麦轮微横移对中（MS_ALIGN_START）：锁死 0° 航向，先平移对齐左侧
@@ -190,7 +206,7 @@ constexpr uint16_t ALIGN_MAX_MS =
 constexpr float CASCADE_MAX_YAW_DEG =
     5.0f; // 串级外环允许的最大纠偏切入角 (±5°，物理防猛打方向撞墙)
 constexpr float CASCADE_KP_DEG_PER_MM =
-    0.14f; // 横向误差 -> 切入角比例 (10mm -> 1.4°, >=36mm 封顶 5°)
+    0.16f; // 横向偏心误差(mm) -> 切入角比例 (双墙 (L-R)/2 与单墙同量纲，15mm -> 2.4°, >=31mm 封顶 5°)
 constexpr float CASCADE_KD_DEG_PER_MMS =
     0.03f; // 横向误差微分 -> 切入角阻尼，抑制回中过冲画龙
 constexpr float DRIVE_STRAFE_KP =
@@ -264,11 +280,11 @@ constexpr uint16_t DEFAULT_TURN_TIMEOUT_MS = 3500; // 单次转向最大超时�
 constexpr int16_t DEFAULT_CROSS_PWM =
     120; // 沿端头通道跨垄与入库速度指令 (VelPID 下约 424 mm/s)
 constexpr uint16_t DEFAULT_EXIT_OUTER_WALL_MM =
-    96; // 出库沿左通道直冲顶围栏时，左侧贴左外围栏目标 (mm)
+    100; // 出库沿左通道直冲顶围栏时，左侧贴左外围栏居中目标 (mm，对齐实测 400mm 通道居中 100mm)
 constexpr uint16_t DEFAULT_CROSS_OUTER_WALL_MM =
-    90; // 端头跨垄换沟时，外侧贴外围栏目标 (mm)
+    100; // 端头跨垄换沟时，外侧贴外围栏目标 (mm)
 constexpr uint16_t DEFAULT_HOME_OUTER_WALL_MM =
-    96; // 最后入库过门时，右侧贴左外围栏目标 (mm)
+    100; // 最后入库过门时，右侧贴左外围栏居中目标 (mm，对齐实测 400mm 通道居中 100mm)
 constexpr uint16_t DEFAULT_CROSS_RIDGE_MAX_MM =
     420; // 内侧超声识别垄端面阈值 (普通垄 ~82mm, 短垄 R4 ~282mm)
 constexpr uint16_t DEFAULT_CROSS_OPEN_MIN_MM =
@@ -281,6 +297,45 @@ constexpr uint16_t DEFAULT_CROSS_CENTER_MM =
     35; // 适配纯原地转 + 去重复防抖(3帧约142mm)：离开垄边再走 35mm 精准落新沟正中
 constexpr uint16_t DEFAULT_CROSS_MAX_DIST_MM =
     625; // 跨垄编码器总里程硬兜底 (防冲过头撞下一条垄)
+// 端头向右平移跨垄：平地档 / 毛毯档双参数（右侧 OpenMV Serial3 $CP1 实时切换，离线时编码器掉速自动兜底）
+constexpr int16_t DEFAULT_STRAFE_CROSS_PWM =
+    118; // 平地档：向右平移巡航速度 (PWM，较 105 提速，末段 180mm 线性减速至 slowPwm=75)
+constexpr uint16_t DEFAULT_STRAFE_CENTER_MM =
+    35; // 平地档：离开垄端面后额外右移对中里程 (mm，恢复实测锁定值 35)
+constexpr uint16_t DEFAULT_STRAFE_MAX_MM =
+    650; // 平地档：横向编码器上限 (mm，恢复实测锁定值 650)
+constexpr int16_t DEFAULT_STRAFE_CARPET_PWM =
+    135; // 毛毯档：向右平移巡航速度 (PWM，全局速度环调柔后小幅补齐过毯动力)
+constexpr int16_t DEFAULT_STRAFE_CARPET_MIN_PWM =
+    110; // 毛毯档：末段 140mm 保底速度 (PWM，避免压毯边降速卡顿)
+constexpr int16_t DEFAULT_STRAFE_STALL_BOOST_PWM =
+    40; // 毛毯档：实测横向速度掉到 <160mm/s 时自动叠加的过毯增扭指令 (PWM)
+constexpr uint16_t DEFAULT_STRAFE_CARPET_CENTER_MM =
+    25; // 毛毯档：离开垄端面后额外右移对中里程 (mm，按实测偏长 3cm 由 55 下调至 25)
+constexpr uint16_t DEFAULT_STRAFE_CARPET_MAX_MM =
+    725; // 毛毯档：横向编码器兜底上限 (mm，按实测偏长 3cm 由 755 下调至 725)
+constexpr uint16_t CARPET_CAM_FRESH_MS =
+    600; // 右侧 OpenMV(Serial3) $CP1 帧有效保鲜期 (ms，超时视为离线走编码器掉速兜底)
+constexpr uint16_t CARPET_DETECT_WINDOW_MM =
+    220; // 仅在跨垄起步前及前 220mm 内采样毛毯判定，避免平移后段提前看到“下下垄”毛毯误触发平地垄
+constexpr uint8_t CARPET_MAX_TRIGGERS =
+    2; // 全场共 2 块毛毯：触发满 2 次后其余垄全部锁定平地档，绝不干扰其他垄
+constexpr uint16_t DEFAULT_STRAFE_WALL_MM =
+    81; // 端头平移跨垄时贴外墙目标 (mm，现场静止实测理想平移位置 F=81mm 居中)
+constexpr uint16_t DEFAULT_STRAFE_END_STOP_MM =
+    125; // 进平移端头时的超声停机触发距 (mm，计入双帧确认+电磁刹车约 44mm 后稳停在 ~81mm)
+constexpr float DEFAULT_STRAFE_YAW_KP =
+    5.0f; // 平移跨垄专用强航向锁比例 (抑制靠外侧轮速偏快导致的歪头内切撞垄)
+constexpr float DEFAULT_STRAFE_YAW_KD =
+    0.22f; // 平移跨垄专用陀螺仪角速度阻尼 (刚起扭就反推纠偏，稳锁 -90°)
+constexpr uint16_t DEFAULT_P1_SPIN_LEFT_MM =
+    135; // L0 末端 P1 自旋前向右微移的左墙安全目标 (mm，通道居中 100mm + 右移 35mm -> 车心距左墙 ~235mm 零碰左墙)
+constexpr uint16_t DEFAULT_P1_SHIFT_MAX_MM =
+    45; // L0 末端 P1 自旋前最大允许右移距离保护 (mm，防超声异常漂入 L1)
+constexpr int16_t DEFAULT_P1_SHIFT_PWM =
+    95; // L0 末端 P1 自旋前单向微右移速度 (PWM)
+constexpr uint16_t DEFAULT_P1_SHIFT_MAX_MS =
+    800; // L0 末端 P1 自旋前右移最大超时保护 (ms)
 constexpr uint16_t DEFAULT_CROSS_CENTER_MS = 1600; // 过垄对中微进超时保护 (ms)
 constexpr uint16_t DEFAULT_CROSS_MAX_MS = 4500;    // 跨垄总超时保护 (ms)
 constexpr uint16_t DEFAULT_SETTLE_MS =
@@ -313,8 +368,8 @@ constexpr bool DEFAULT_VEL_PID_ENABLED = true;
 constexpr float DEFAULT_WHEEL_MAX_MMS =
     900.0f; // 指令满幅 (255) 对应的目标轮速 (mm/s，333RPM 地面稳妥不饱和)
 constexpr float DEFAULT_VEL_KP =
-    0.10f; // 速度环比例系数 (适配 3.53 mm/s per PWM)
-constexpr float DEFAULT_VEL_KI = 0.25f; // 速度环积分系数
+    0.10f; // 速度环比例系数 (恢复柔和手感，避免平地平移力矩过猛)
+constexpr float DEFAULT_VEL_KI = 0.25f; // 速度环积分系数 (恢复柔和手感)
 
 // ============================================================================
 // 8. 四路疏果/击打执行机构舵机配置（接扩展板顶部 12 路舵机排针：D32 / D33 / D34
@@ -328,10 +383,12 @@ constexpr float DEFAULT_VEL_KI = 0.25f; // 速度环积分系数
 //      RU (右高) = D35
 // ============================================================================
 constexpr uint8_t SERVO_COUNT = 4;
-constexpr uint8_t PIN_SERVO_LD = 32; // 左低 (LD)
-constexpr uint8_t PIN_SERVO_RD = 33; // 右低 (RD)
-constexpr uint8_t PIN_SERVO_LU = 34; // 左高 (LU)
-constexpr uint8_t PIN_SERVO_RU = 35; // 右高 (RU)
+constexpr bool SERVO_ONLY_D35 =
+    true; // 当前仅接左上工作舵机 (通道3 = D35)，retractAll/zero 仅驱动该路不挂载 D32~D34
+constexpr uint8_t PIN_SERVO_LD = 32; // 左低 (LD，当前停用)
+constexpr uint8_t PIN_SERVO_RD = 33; // 右低 (RD，当前停用)
+constexpr uint8_t PIN_SERVO_LU = 34; // 左高 (LU，当前停用)
+constexpr uint8_t PIN_SERVO_RU = 35; // 工作舵机通道3 (实车左上舵机接 D35)
 constexpr uint16_t SERVO_MIN_US =
     500; // 0° 对应脉宽 (us)，适配 MG996R 180° 舵机
 constexpr uint16_t SERVO_MAX_US = 2500;  // 180° 对应脉宽 (us)
@@ -354,12 +411,11 @@ constexpr uint8_t SERVO_RD_STRIKE_DEG =
 constexpr uint8_t SERVO_LU_IDLE_DEG = 150; // 左高 (D34) 竖直收回角
 constexpr uint8_t SERVO_LU_STRIKE_DEG =
     15;                                   // 左高 (D34) 外扩 135° 击打角 (-135°)
-constexpr uint8_t SERVO_RU_IDLE_DEG = 30; // 右高 (D35) 竖直收回角
+constexpr uint8_t SERVO_RU_IDLE_DEG = 150; // 通道3 (D35 左上工作舵机) 初始竖直收回角 150°
 constexpr uint8_t SERVO_RU_STRIKE_DEG =
-    165; // 右高 (D35) 外扩 135° 击打角 (+135°)
+    55; // 通道3 (D35 左上工作舵机) 默认下方果击打角 55° (上方果 25° 见 harvest_config.h)
 constexpr uint16_t SERVO_STRIKE_HOLD_MS =
-    480; // 单次外扩 135°~140° 保持时长 (ms，MG996R 转满约
-         // 380ms)，到位后自动回竖直位
+    450; // 150°->25°/55° (95°~125°) 到位即刻收回时长 (ms)
 
 // ============================================================================
 // 9. 双路 OpenMV 视觉串口配置（接扩展板左下角 "四组UART串口" 2 和 3）
@@ -376,7 +432,7 @@ constexpr uint16_t SERVO_STRIKE_HOLD_MS =
 constexpr uint32_t OPENMV_BAUD_RATE = 115200;
 constexpr uint16_t OPENMV_ONLINE_TIMEOUT_MS =
     1000;                                   // 超过 1s 未收到合法 MV1 帧视为离线
-constexpr float VEL_INTEGRAL_LIMIT = 95.0f; // 积分抗饱和限幅
+constexpr float VEL_INTEGRAL_LIMIT = 95.0f; // 积分抗饱和限幅 (恢复柔和限幅，不让平地猛给力矩)
 constexpr uint16_t VEL_FAULT_MS =
     450; // 编码器断线/反相超过 450ms 自动切回开环防飞车保护
 

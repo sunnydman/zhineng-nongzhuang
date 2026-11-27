@@ -18,8 +18,12 @@ def encode(seq, capture_ms, state, target, green_count, yellow_count):
     return ("$%s*%02X\n" % (payload, checksum)).encode("ascii")
 
 
-def encode_harvest(seq, near, target, aligned, stop_mode=False):
-    payload = "%s,%d,%d,%s,%d" % ("HV2" if stop_mode else "HV1", seq, int(near), target, int(aligned))
+def encode_harvest(seq, near, target, aligned, stop_mode=False, err_px=None):
+    if stop_mode:
+        err_val = 999 if err_px is None else max(-320, min(320, int(err_px)))
+        payload = "HV3,%d,%d,%s,%d,%d" % (seq, int(near), target, int(aligned), err_val)
+    else:
+        payload = "HV1,%d,%d,%s,%d" % (seq, int(near), target, int(aligned))
     checksum = 0
     for value in payload.encode("ascii"):
         checksum ^= value

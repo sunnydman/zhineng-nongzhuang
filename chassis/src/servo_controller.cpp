@@ -17,8 +17,8 @@ const uint8_t ServoController::kPins[SERVO_COUNT] = {
 const char* const ServoController::kNames[SERVO_COUNT] = {
     "LD(左低/D32)",
     "RD(右低/D33)",
-    "LU(左高/D34)",
-    "RU(右高/D35)",
+    "LU(D34)",
+    "WORK(左上/D35)",
 };
 
 const uint8_t ServoController::kIdleDeg[SERVO_COUNT] = {
@@ -108,6 +108,15 @@ void ServoController::setAngle(uint8_t idx, uint8_t deg) {
 
 void ServoController::setAllStaggered(uint8_t deg, uint16_t gapMs) {
   stopTest();
+  if (SERVO_ONLY_D35) {
+    Serial.print(F("[SERVO] 归位 "));
+    Serial.print(kNames[SERVO_RU]);
+    Serial.print(F(" -> "));
+    Serial.print(deg);
+    Serial.println(F(" deg"));
+    setAngle(SERVO_RU, deg);
+    return;
+  }
   for (uint8_t i = 0; i < SERVO_COUNT; ++i) {
     Serial.print(F("[SERVO] 归位 "));
     Serial.print(kNames[i]);
@@ -142,6 +151,10 @@ void ServoController::retractAt(uint8_t idx, uint8_t angle) {
 
 void ServoController::retractAll(uint16_t gapMs) {
   stopTest();
+  if (SERVO_ONLY_D35) {
+    retract(SERVO_RU);
+    return;
+  }
   for (uint8_t i = 0; i < SERVO_COUNT; ++i) {
     retract(i);
     if (gapMs > 0 && (i + 1) < SERVO_COUNT) {

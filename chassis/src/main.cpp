@@ -18,15 +18,692 @@
 #include "config.h"
 #include "encoder_array.h"
 #include "harvest_config.h"
-#include "harvest_dual.h"
 #include "imu_serial.h"
 #include "mission.h"
 #include "motor_driver.h"
 #include "openmv_serial.h"
 #include "servo_controller.h"
-#include "storage.h"
 #include "tracker.h"
 #include "ultrasonic_array.h"
+
+#if CHASSIS_SLIM_ACTIVE
+// ============================================================================
+// 【精简比赛模式】只保留：最终 7 垄巡线（双超声居中 + 平地/毛毯平移）+ L2~L7 视觉击打
+//   - 剔除所有台架测试/旧双边状态机/大段帮助与 EEPROM 调试指令，大幅缩减 Flash、烧录提速近一倍；
+//   - 完整调试代码仍在下方 #else 分支，随时把 config.h 的 MATCH_SLIM_BUILD 改 0 即可切回。
+// ============================================================================
+static_assert(HARVEST_STRIKE_CYCLE_MS > SERVO_STRIKE_HOLD_MS,
+              "Harvest cycle must include a retract interval after the servo timer");
+static_assert(HARVEST_WORK_SERVO_CHANNEL < SERVO_COUNT, "Invalid harvest servo channel");
+
+namespace {
+
+MotorDriver gMotors;
+UltrasonicArray gUltrasonics;
+EncoderArray gEncoders;
+ImuSerial gImu;
+OpenMvManager gOpenMv;
+CorridorTracker gTracker;
+MissionController gMission;
+ServoController gServos;
+
+// 见绿果立马刹停 -> 静止3帧均值确认 -> 编码器精微调到视觉中心(±12px) -> D35击打 -> 静止复核确认打落(未落自动补打1次)
+enum HarvestAlignState : uint8_t { HA_OFF, HA_PEEK, HA_NUDGE, HA_STRIKE, HA_VERIFY };
+HarvestAlignState gAlignState = HA_OFF;
+uint32_t gAlignStateMs = 0;
+uint32_t gAlignBrakeMs = 0;
+bool gAlignBraking = false;
+bool gAlignLaneForward = true;
+bool gAlignBacktracked = false;
+uint8_t gAlignStrikeCount = 0;
+float gAlignOriginMm = 0.0f;
+float gAlignNudgeStartMm = 0.0f;
+float gAlignNudgeTargetMm = 0.0f;
+float gAlignYawDeg = 0.0f;
+bool gAlignUseImu = false;
+uint8_t gAlignSteps = 0;
+uint16_t gAlignLastSeq = 0;
+bool gAlignHasSeq = false;
+uint8_t gAlignConfirmStreak = 0;
+uint8_t gAlignClearStreak = 0;
+int32_t gAlignErrSum = 0;
+char gAlignConfirmTarget = 'N';
+int8_t gHarvestStrikeChannel = -1;
+
+uint8_t gMatchHarvestLane = 0;
+float gMatchLaneStartMm = 0.0f;
+bool gCooldownActive = false;
+float gCooldownStartMm = 0.0f;
+float gCooldownDistMm = HARVEST_TREE_COOLDOWN_MM;
+
+bool gStreamTelemetry = false;
+uint32_t gLastTelemetryMs = 0;
+
+bool gArmedCountdown = false;
+uint32_t gLaunchAtMs = 0;
+uint8_t gLaunchMode = AUTO_START_MODE;
+uint8_t gLaunchLanes = AUTO_START_LANES;
+
+bool gBtnLastRaw = HIGH;
+bool gBtnStable = HIGH;
+uint32_t gBtnLastChangeMs = 0;
+
+constexpr size_t kCmdBufSize = 32;
+char gCmdBuf[kCmdBufSize];
+size_t gCmdLen = 0;
+
+const HarvestFrame& harvestFrame(uint32_t nowMs) {
+  const auto& f2 = gOpenMv.port2().harvest();
+  const auto& f3 = gOpenMv.port3().harvest();
+  const bool ok2 = f2.received && f2.stopMode && (nowMs - f2.rxMs <= HARVEST_FRAME_FRESH_MS);
+  const bool ok3 = f3.received && f3.stopMode && (nowMs - f3.rxMs <= HARVEST_FRAME_FRESH_MS);
+  if (HARVEST_CAMERA_PORT == 3) {
+    return (ok3 || !ok2) ? f3 : f2;
+  }
+  return (ok2 || !ok3) ? f2 : f3;
+}
+
+bool stopCameraFresh(const HarvestFrame& frame, uint32_t nowMs) {
+  return frame.received && frame.stopMode && (nowMs - frame.rxMs <= HARVEST_FRAME_FRESH_MS);
+}
+
+void resetHarvestState() {
+  if (gHarvestStrikeChannel >= 0) {
+    gServos.retractAt(static_cast<uint8_t>(gHarvestStrikeChannel), HARVEST_WORK_HOME_DEG);
+    gHarvestStrikeChannel = -1;
+  }
+  gAlignState = HA_OFF;
+  gAlignBraking = false;
+  gAlignBacktracked = false;
+  gAlignStrikeCount = 0;
+  gAlignSteps = 0;
+  gAlignHasSeq = false;
+  gAlignConfirmStreak = 0;
+  gAlignClearStreak = 0;
+  gAlignErrSum = 0;
+  gAlignConfirmTarget = 'N';
+  gMatchHarvestLane = 0;
+  gCooldownActive = false;
+  gTracker.setHarvestPause(false);
+  gTracker.setHarvestSpeedCap(-1);
+}
+
+void cancelAll() {
+  gArmedCountdown = false;
+  gMission.abort();
+  gServos.stopTest();
+  resetHarvestState();
+}
+
+void armFullMatch(uint8_t lanes, uint16_t delayMs, uint32_t nowMs) {
+  cancelAll();
+  gLaunchMode = 2;
+  gLaunchLanes = lanes;
+  if (delayMs == 0) {
+    gMission.startFullMatch(gLaunchLanes, nowMs);
+  } else {
+    gArmedCountdown = true;
+    gLaunchAtMs = nowMs + delayMs;
+    Serial.print(F("[ARM] 7-lane match in "));
+    Serial.print(delayMs);
+    Serial.println(F("ms"));
+  }
+}
+
+void enterAlignPeek(uint32_t nowMs, bool brakeNow) {
+  if (brakeNow) {
+    gMotors.brakeAll();
+    gAlignBraking = true;
+    gAlignBrakeMs = nowMs;
+  } else {
+    gMotors.stopAll();
+    gAlignBraking = false;
+  }
+  gAlignState = HA_PEEK;
+  gAlignStateMs = nowMs;
+  gAlignHasSeq = false;
+  gAlignConfirmStreak = 0;
+  gAlignClearStreak = 0;
+  gAlignErrSum = 0;
+  gAlignConfirmTarget = 'N';
+}
+
+void resumeAfterHarvest(float odomMm, float cooldownMm) {
+  if (gHarvestStrikeChannel >= 0) {
+    gHarvestStrikeChannel = -1;
+  }
+  gAlignState = HA_OFF;
+  gAlignBraking = false;
+  gAlignBacktracked = false;
+  gAlignStrikeCount = 0;
+  gAlignSteps = 0;
+  gAlignHasSeq = false;
+  gAlignConfirmStreak = 0;
+  gAlignClearStreak = 0;
+  gAlignErrSum = 0;
+  gAlignConfirmTarget = 'N';
+  gCooldownActive = true;
+  gCooldownStartMm = odomMm;
+  gCooldownDistMm = cooldownMm;
+  gTracker.setHarvestPause(false);
+}
+
+void updateMatchHarvest(uint32_t nowMs) {
+  if (!HARVEST_FULL_MATCH_ENABLED || !HARVEST_WORK_READY) {
+    return;
+  }
+
+  const bool inHarvestLane = (gMission.state() == MS_TRACK_LANE) &&
+                             (gMission.currentLane() >= HARVEST_MATCH_FIRST_LANE);
+  if (!inHarvestLane) {
+    if (gAlignState != HA_OFF || gMatchHarvestLane != 0) {
+      resetHarvestState();
+    }
+    return;
+  }
+
+  const float odom = gEncoders.avgDistanceMm();
+  const uint8_t lane = gMission.currentLane();
+  if (lane != gMatchHarvestLane) {
+    gMatchHarvestLane = lane;
+    gMatchLaneStartMm = odom;
+    gCooldownActive = false;
+    gAlignState = HA_OFF;
+    gAlignBraking = false;
+    gTracker.setHarvestPause(false);
+  }
+
+  const auto& frame = harvestFrame(nowMs);
+  const bool camFresh = stopCameraFresh(frame, nowMs);
+
+  if (gAlignBraking && (nowMs - gAlignBrakeMs) >= HARVEST_END_BRAKE_MS) {
+    gMotors.stopAll();
+    gAlignBraking = false;
+  }
+
+  if (gAlignState == HA_OFF) {
+    if (!camFresh) {
+      gTracker.setHarvestSpeedCap(-1);
+      return;
+    }
+    if (gCooldownActive && fabs(odom - gCooldownStartMm) >= gCooldownDistMm) {
+      gCooldownActive = false;
+    }
+    gTracker.setHarvestSpeedCap(
+        (!gCooldownActive && frame.nearFruit) ? HARVEST_MATCH_NEAR_PWM : HARVEST_MATCH_CRUISE_PWM);
+
+    if (gCooldownActive) {
+      return;
+    }
+    if (fabs(odom - gMatchLaneStartMm) < HARVEST_LANE_ENTRY_GUARD_MM) {
+      return;
+    }
+
+    // 接近端头停机区时不再触发击打，防止停车微调撞端墙
+    const bool isFwd = (gTracker.status().mode == MODE_TRACK_FWD);
+    const auto& leadUs = gUltrasonics.get(isFwd ? US_FRONT : US_REAR);
+    const uint16_t endGuardMm =
+        (lane < gMission.totalLanes() ? DEFAULT_STRAFE_END_STOP_MM
+                                      : (isFwd ? gTracker.params().frontStopMm : gTracker.params().rearStopMm)) +
+        25U;
+    if (leadUs.valid && leadUs.filteredMm <= endGuardMm) {
+      return;
+    }
+
+    if (frame.hasErr) {
+      gAlignYawDeg = gImu.isOnline(nowMs) ? gImu.yawDeg() : gMission.nominalHeadingDeg();
+      gAlignUseImu = gImu.isOnline(nowMs);
+      gAlignLaneForward = isFwd;
+      gAlignBacktracked = false;
+      gAlignStrikeCount = 0;
+      gAlignOriginMm = odom;
+      gAlignSteps = 0;
+      gTracker.setHarvestPause(true);
+      Serial.print(F("[HV] L"));
+      Serial.print(lane);
+      Serial.print(F(" GREEN->STOP errPx="));
+      Serial.println(frame.errPx);
+      enterAlignPeek(nowMs, true);
+    }
+    return;
+  }
+
+  if (gAlignState == HA_PEEK) {
+    if (!camFresh || (nowMs - gAlignStateMs) >= 2600UL) {
+      Serial.println(F("[HV] PEEK skip -> resume"));
+      resumeAfterHarvest(odom, HARVEST_FAIL_COOLDOWN_MM);
+      return;
+    }
+    float maxSpd = 0.0f;
+    for (uint8_t i = 0; i < WHEEL_COUNT; ++i) {
+      maxSpd = max(maxSpd, fabs(gEncoders.speedMmPerSec(static_cast<WheelId>(i))));
+    }
+    if ((nowMs - gAlignStateMs) < 280UL || maxSpd > HARVEST_STOPPED_WHEEL_MMS) {
+      return;
+    }
+
+    // 若首停刹停略冲过视野边缘导致静止 750ms 仍未看到果，自动逆行进方向回拉 45mm 把果拉回视野
+    if (gAlignSteps == 0 && !gAlignBacktracked && gAlignConfirmStreak == 0 &&
+        (nowMs - gAlignStateMs) >= 750UL) {
+      const float backMm = gAlignLaneForward ? -HARVEST_LOST_BACKTRACK_MM : HARVEST_LOST_BACKTRACK_MM;
+      const auto& fUs = gUltrasonics.get(US_FRONT);
+      const auto& bUs = gUltrasonics.get(US_REAR);
+      const bool blocked =
+          (backMm > 0.0f && fUs.valid && fUs.filteredMm <= gTracker.params().frontStopMm + 20U) ||
+          (backMm < 0.0f && bUs.valid && bUs.filteredMm <= gTracker.params().rearStopMm + 20U);
+      gAlignBacktracked = true;
+      if (!blocked) {
+        Serial.print(F("[HV] Backtrack "));
+        Serial.print(backMm, 0);
+        Serial.println(F("mm"));
+        gAlignNudgeStartMm = odom;
+        gAlignNudgeTargetMm = backMm;
+        gAlignState = HA_NUDGE;
+        gAlignStateMs = nowMs;
+        gAlignBraking = false;
+        return;
+      }
+    }
+
+    if (gAlignHasSeq && frame.seq == gAlignLastSeq) {
+      return;
+    }
+    gAlignHasSeq = true;
+    gAlignLastSeq = frame.seq;
+
+    const bool confirmed = frame.nearFruit && frame.hasErr && (frame.target == 'H' || frame.target == 'L');
+    if (!confirmed) {
+      gAlignConfirmStreak = 0;
+      gAlignErrSum = 0;
+      gAlignConfirmTarget = 'N';
+      return;
+    }
+    if (gAlignConfirmStreak == 0 || frame.target == gAlignConfirmTarget) {
+      gAlignConfirmTarget = frame.target;
+      gAlignErrSum += frame.errPx;
+      ++gAlignConfirmStreak;
+    } else {
+      gAlignConfirmTarget = frame.target;
+      gAlignErrSum = frame.errPx;
+      gAlignConfirmStreak = 1;
+    }
+    if (gAlignConfirmStreak < HARVEST_ALIGN_CONFIRM_FRAMES) {
+      return;
+    }
+
+    const int16_t avgErrPx = static_cast<int16_t>(gAlignErrSum / HARVEST_ALIGN_CONFIRM_FRAMES);
+    const bool centered = frame.aligned && (abs(avgErrPx) <= HARVEST_ALIGN_TOL_PX);
+    if (centered) {
+      const uint8_t strikeDeg =
+          (gAlignConfirmTarget == 'H') ? HARVEST_WORK_HIGH_DEG : HARVEST_WORK_LOW_DEG;
+      ++gAlignStrikeCount;
+      Serial.print(F("[HV] STRIKE #"));
+      Serial.print(gAlignStrikeCount);
+      Serial.print(' ');
+      Serial.print(gAlignConfirmTarget);
+      Serial.print(F(" avgErr="));
+      Serial.print(avgErrPx);
+      Serial.print(F(" deg="));
+      Serial.println(strikeDeg);
+      gHarvestStrikeChannel = HARVEST_WORK_SERVO_CHANNEL;
+      gServos.triggerStrikeAt(HARVEST_WORK_SERVO_CHANNEL, strikeDeg, HARVEST_WORK_HOME_DEG, nowMs);
+      gAlignState = HA_STRIKE;
+      gAlignStateMs = nowMs;
+      return;
+    }
+
+    if (gAlignSteps >= HARVEST_ALIGN_MAX_STEPS ||
+        fabs(odom - gAlignOriginMm) >= HARVEST_ALIGN_MAX_RANGE_MM) {
+      Serial.println(F("[HV] Max nudge -> resume"));
+      resumeAfterHarvest(odom, HARVEST_FAIL_COOLDOWN_MM);
+      return;
+    }
+
+    // 车身始终锁 -90°（左侧朝 +Y），正/倒车沟内 avgErrPx > 0 均对应前移 (+X)、< 0 对应后移 (-X)
+    // 取 0.70 阻尼系数避免来回过冲，精步收敛到 ±12px 视觉中心
+    float stepMm = (static_cast<float>(avgErrPx) / 1.4f) * 0.70f;
+    if (fabs(stepMm) < 6.0f) {
+      stepMm = (avgErrPx > 0) ? 6.0f : -6.0f;
+    }
+    stepMm = constrain(stepMm, -75.0f, 75.0f);
+
+    const auto& fUs = gUltrasonics.get(US_FRONT);
+    const auto& bUs = gUltrasonics.get(US_REAR);
+    if (stepMm > 0.0f && fUs.valid && fUs.filteredMm <= gTracker.params().frontStopMm + 20U) {
+      resumeAfterHarvest(odom, HARVEST_FAIL_COOLDOWN_MM);
+      return;
+    }
+    if (stepMm < 0.0f && bUs.valid && bUs.filteredMm <= gTracker.params().rearStopMm + 20U) {
+      resumeAfterHarvest(odom, HARVEST_FAIL_COOLDOWN_MM);
+      return;
+    }
+
+    ++gAlignSteps;
+    Serial.print(F("[HV] NUDGE #"));
+    Serial.print(gAlignSteps);
+    Serial.print(F(" err="));
+    Serial.print(avgErrPx);
+    Serial.print(F(" -> "));
+    Serial.print(stepMm, 1);
+    Serial.println(F("mm"));
+    gAlignNudgeStartMm = odom;
+    gAlignNudgeTargetMm = stepMm;
+    gAlignState = HA_NUDGE;
+    gAlignStateMs = nowMs;
+    gAlignBraking = false;
+    return;
+  }
+
+  if (gAlignState == HA_NUDGE) {
+    const float moved = fabs(odom - gAlignNudgeStartMm);
+    const float stopAt = max(3.0f, fabs(gAlignNudgeTargetMm) - 2.0f);
+    if (moved >= stopAt || (nowMs - gAlignStateMs) >= 1600UL) {
+      enterAlignPeek(nowMs, true);
+      return;
+    }
+    const int16_t cmdFwd = (gAlignNudgeTargetMm >= 0.0f) ? HARVEST_NUDGE_PWM : -HARVEST_NUDGE_PWM;
+    int16_t cmdTurn = 0;
+    if (gAlignUseImu && gImu.isOnline(nowMs)) {
+      const float yawErr = ImuSerial::wrapAngleDeg(gAlignYawDeg - gImu.yawDeg());
+      cmdTurn = constrain(-static_cast<int16_t>(gTracker.params().kpYawHold * yawErr), -20, 20);
+    }
+    gMotors.setTank(cmdFwd, cmdTurn);
+    return;
+  }
+
+  if (gAlignState == HA_STRIKE) {
+    if ((nowMs - gAlignStateMs) >= HARVEST_STRIKE_CYCLE_MS) {
+      gHarvestStrikeChannel = -1;
+      if (gAlignStrikeCount < HARVEST_MAX_STRIKES_PER_TREE) {
+        gAlignState = HA_VERIFY;
+        gAlignStateMs = nowMs;
+        gAlignHasSeq = false;
+        gAlignClearStreak = 0;
+        gAlignConfirmStreak = 0;
+        gAlignErrSum = 0;
+      } else {
+        Serial.println(F("[HV] DONE(2) -> resume"));
+        resumeAfterHarvest(odom, HARVEST_TREE_COOLDOWN_MM);
+      }
+    }
+    return;
+  }
+
+  if (gAlignState == HA_VERIFY) {
+    if (!camFresh || (nowMs - gAlignStateMs) >= HARVEST_VERIFY_TIMEOUT_MS) {
+      Serial.println(F("[HV] VERIFY ok -> resume"));
+      resumeAfterHarvest(odom, HARVEST_TREE_COOLDOWN_MM);
+      return;
+    }
+    if ((nowMs - gAlignStateMs) < 250UL) {
+      return;
+    }
+    if (gAlignHasSeq && frame.seq == gAlignLastSeq) {
+      return;
+    }
+    gAlignHasSeq = true;
+    gAlignLastSeq = frame.seq;
+
+    if (!frame.hasErr) {
+      gAlignConfirmStreak = 0;
+      if (++gAlignClearStreak >= HARVEST_VERIFY_CLEAR_FRAMES) {
+        Serial.println(F("[HV] CLEARED -> resume"));
+        resumeAfterHarvest(odom, HARVEST_TREE_COOLDOWN_MM);
+      }
+    } else if (frame.target == 'H' || frame.target == 'L') {
+      gAlignClearStreak = 0;
+      if (++gAlignConfirmStreak >= 2) {
+        Serial.println(F("[HV] STILL GREEN -> re-align & strike #2"));
+        gAlignOriginMm = odom;
+        gAlignSteps = 0;
+        gAlignBacktracked = true;
+        enterAlignPeek(nowMs, false);
+      }
+    }
+  }
+}
+
+void printDistanceField(UltrasonicId id) {
+  const auto& r = gUltrasonics.get(id);
+  Serial.print(UltrasonicArray::sensorName(id));
+  Serial.print('=');
+  if (r.valid) {
+    Serial.print(r.filteredMm);
+  } else {
+    Serial.print(F("---"));
+  }
+}
+
+void printTelemetry(uint32_t nowMs) {
+  const auto& st = gTracker.status();
+  Serial.print('[');
+  if (gMission.isActive()) {
+    Serial.print(F("M:"));
+    Serial.print(MissionController::stateName(gMission.state()));
+    if (gMission.state() == MS_CROSS_RIDGE) {
+      Serial.print(':');
+      Serial.print(MissionController::crossPhaseName(gMission.crossPhase()));
+    } else if (gMission.totalLanes() > 0) {
+      Serial.print(' ');
+      Serial.print(gMission.currentLane());
+      Serial.print('/');
+      Serial.print(gMission.totalLanes());
+    }
+  } else {
+    Serial.print(CorridorTracker::modeName(st.mode));
+  }
+  Serial.print('|');
+  Serial.print(CorridorTracker::wallModeName(st.wallMode));
+  Serial.print(F("] "));
+
+  printDistanceField(US_FRONT); Serial.print(' ');
+  printDistanceField(US_REAR);  Serial.print(' ');
+  printDistanceField(US_LEFT);  Serial.print(' ');
+  printDistanceField(US_RIGHT);
+
+  Serial.print(F(" | Y="));
+  if (gImu.isOnline(nowMs)) Serial.print(gImu.yawDeg(), 1);
+  else Serial.print(F("OFF"));
+  Serial.print(F(" err=")); Serial.print(st.errMm);
+  Serial.print(F(" | HV=")); Serial.print(static_cast<uint8_t>(gAlignState));
+  const auto& obs = harvestFrame(nowMs);
+  if (obs.received) {
+    Serial.print(F(" n=")); Serial.print(obs.nearFruit);
+    Serial.print(F(" t=")); Serial.print(obs.target);
+    Serial.print(F(" a=")); Serial.print(obs.aligned);
+    if (obs.hasErr) {
+      Serial.print(F(" e=")); Serial.print(obs.errPx);
+    }
+  }
+  Serial.println();
+}
+
+void printSlimStatus(uint32_t nowMs) {
+  Serial.print(F("[SLIM] mode=")); Serial.print(AUTO_START_MODE);
+  Serial.print(F(" hv=")); Serial.print(HARVEST_FULL_MATCH_ENABLED ? 1 : 0);
+  Serial.print(F(" wall=")); Serial.print(DEFAULT_STRAFE_WALL_MM);
+  Serial.print(F(" flat=")); Serial.print(DEFAULT_STRAFE_MAX_MM);
+  Serial.print(F(" carpet=")); Serial.print(DEFAULT_STRAFE_CARPET_MAX_MM);
+  Serial.print(F(" IMU=")); Serial.println(gImu.isOnline(nowMs) ? F("ON") : F("OFF"));
+  gOpenMv.printSummary(nowMs);
+}
+
+void toLowerStr(char* s) {
+  while (*s != '\0') {
+    *s = static_cast<char>(tolower(static_cast<unsigned char>(*s)));
+    s++;
+  }
+}
+
+void processCommandLine(char* line) {
+  char* tok0 = strtok(line, " \t\r\n");
+  if (tok0 == nullptr) return;
+  toLowerStr(tok0);
+  const uint32_t nowMs = millis();
+
+  if (strcmp(tok0, "x") == 0 || strcmp(tok0, "stop") == 0) {
+    cancelAll();
+    Serial.println(F("[CMD] STOP"));
+  } else if (strcmp(tok0, "u") == 0) {
+    gStreamTelemetry = !gStreamTelemetry;
+    Serial.println(gStreamTelemetry ? F("[CMD] Telemetry ON") : F("[CMD] Telemetry OFF"));
+  } else if (strcmp(tok0, "p") == 0) {
+    printSlimStatus(nowMs);
+  } else if (strcmp(tok0, "mv") == 0) {
+    gOpenMv.printSummary(nowMs);
+  } else if (strcmp(tok0, "f") == 0) {
+    char* t1 = strtok(nullptr, " \t");
+    uint8_t lanes = (t1 != nullptr) ? static_cast<uint8_t>(constrain(atoi(t1), 1, 14)) : AUTO_START_LANES;
+    armFullMatch(lanes, 0, nowMs);
+  } else if (strcmp(tok0, "sc") == 0) {
+    cancelAll();
+    gMission.startStrafeCrossTest(nowMs);
+  } else if (strcmp(tok0, "sv") == 0) {
+    char* t1 = strtok(nullptr, " \t");
+    if (t1 == nullptr) {
+      gServos.retractAll(150);
+      return;
+    }
+    toLowerStr(t1);
+    if (strcmp(t1, "home") == 0) {
+      gServos.retractAt(HARVEST_WORK_SERVO_CHANNEL, HARVEST_WORK_HOME_DEG);
+    } else if (strcmp(t1, "hith") == 0) {
+      gServos.triggerStrikeAt(HARVEST_WORK_SERVO_CHANNEL, HARVEST_WORK_HIGH_DEG, HARVEST_WORK_HOME_DEG, nowMs);
+    } else if (strcmp(t1, "hitl") == 0) {
+      gServos.triggerStrikeAt(HARVEST_WORK_SERVO_CHANNEL, HARVEST_WORK_LOW_DEG, HARVEST_WORK_HOME_DEG, nowMs);
+    } else if (strcmp(t1, "off") == 0) {
+      gServos.detachAll();
+    }
+  }
+}
+
+void pollSerial() {
+  while (Serial.available() > 0) {
+    char c = static_cast<char>(Serial.read());
+    if (c == ' ' && gCmdLen == 0) {
+      cancelAll();
+      Serial.println(F("[E-STOP]"));
+      continue;
+    }
+    if (c == '\r' || c == '\n') {
+      if (gCmdLen > 0) {
+        gCmdBuf[gCmdLen] = '\0';
+        processCommandLine(gCmdBuf);
+        gCmdLen = 0;
+      }
+      continue;
+    }
+    if (gCmdLen < (kCmdBufSize - 1)) gCmdBuf[gCmdLen++] = c;
+    else gCmdLen = 0;
+  }
+}
+
+void pollStartButton(uint32_t nowMs) {
+  if (!ENABLE_START_BUTTON) return;
+  bool raw = digitalRead(PIN_START_BTN);
+  if (raw != gBtnLastRaw) {
+    gBtnLastRaw = raw;
+    gBtnLastChangeMs = nowMs;
+  }
+  if ((nowMs - gBtnLastChangeMs) >= BTN_DEBOUNCE_MS && raw != gBtnStable) {
+    gBtnStable = raw;
+    if (gBtnStable == LOW) {
+      if (gArmedCountdown || gMission.isActive() || gTracker.status().mode != MODE_IDLE) {
+        cancelAll();
+        Serial.println(F("[BTN] STOP"));
+      } else {
+        armFullMatch(AUTO_START_LANES, BTN_START_DELAY_MS, nowMs);
+      }
+    }
+  }
+}
+
+void updateStatusLed(uint32_t nowMs) {
+  bool ledOn = false;
+  if (gArmedCountdown) ledOn = ((nowMs / 80UL) % 2UL) == 0;
+  else if (gMission.isActive() || gTracker.status().mode != MODE_IDLE) ledOn = true;
+  else if (gImu.isOnline(nowMs)) ledOn = ((nowMs / 500UL) % 2UL) == 0;
+  else ledOn = ((nowMs / 150UL) % 2UL) == 0;
+  digitalWrite(LED_BUILTIN, ledOn ? HIGH : LOW);
+}
+
+}  // namespace
+
+void setup() {
+  gMotors.begin();
+  pinMode(LED_BUILTIN, OUTPUT);
+  digitalWrite(LED_BUILTIN, LOW);
+  if (ENABLE_START_BUTTON) {
+    pinMode(PIN_START_BTN, INPUT_PULLUP);
+  }
+
+  gUltrasonics.begin();
+  gEncoders.begin();
+  gImu.begin(IMU_BAUD_RATE);
+  gOpenMv.begin(OPENMV_BAUD_RATE);
+  gServos.begin();
+  gTracker.begin(&gMotors, &gUltrasonics, &gImu);
+  gMission.begin(&gMotors, &gUltrasonics, &gEncoders, &gImu, &gTracker, &gOpenMv);
+
+  Serial.begin(SERIAL_BAUD_RATE);
+  delay(200);
+  printSlimStatus(millis());
+
+  if (AUTO_START_MODE == 2) {
+    gServos.retractAll(150);
+    armFullMatch(AUTO_START_LANES, AUTO_START_DELAY_MS, millis());
+  } else if (AUTO_START_MODE == 7) {
+    gServos.retractAll(150);
+    gArmedCountdown = true;
+    gLaunchMode = 7;
+    gLaunchAtMs = millis() + AUTO_START_DELAY_MS;
+    Serial.println(F("[ARM] Single strafe test in 3000ms"));
+  } else {
+    Serial.println(F("[BOOT] IDLE (cmd: F / SC / U / P / SV / X)"));
+  }
+}
+
+void loop() {
+  pollSerial();
+  uint32_t nowMs = millis();
+  pollStartButton(nowMs);
+
+  if (gArmedCountdown && static_cast<int32_t>(nowMs - gLaunchAtMs) >= 0) {
+    gArmedCountdown = false;
+    if (gLaunchMode == 7) {
+      gMission.startStrafeCrossTest(nowMs);
+    } else {
+      gMission.startFullMatch(gLaunchLanes, nowMs);
+    }
+  }
+
+  gImu.update(nowMs);
+  gOpenMv.update(nowMs);
+  bool sampled = gUltrasonics.update(nowMs);
+
+  nowMs = millis();
+  gImu.update(nowMs);
+  gOpenMv.update(nowMs);
+  gEncoders.update(nowMs);
+
+  updateMatchHarvest(nowMs);
+  if (sampled) {
+    gTracker.update(nowMs);
+  }
+  gMission.update(nowMs);
+  gServos.update(nowMs);
+  gMotors.updateVelocityLoop(gEncoders, nowMs);
+  updateStatusLed(nowMs);
+
+  if (gStreamTelemetry && (nowMs - gLastTelemetryMs) >= TELEMETRY_INTERVAL_MS) {
+    gLastTelemetryMs = nowMs;
+    printTelemetry(nowMs);
+  }
+}
+
+#else  // !CHASSIS_SLIM_ACTIVE (完整调试固件)
+#include "harvest_dual.h"
+#include "storage.h"
 
 static_assert(HARVEST_STRIKE_CYCLE_MS > SERVO_STRIKE_HOLD_MS,
               "Harvest cycle must include a retract interval after the servo timer");
@@ -60,6 +737,32 @@ int8_t gDualChannels[2] = {-1, -1};
 uint32_t gDualStrikeMs[2] = {};
 bool gLaneBraking = false;
 uint32_t gLaneBrakeMs = 0;
+bool gHarvestWatch = false;
+uint16_t gHarvestWatchLastSeq = 0;
+bool gHarvestWatchHasSeq = false;
+uint8_t gHarvestWatchStreak = 0;
+char gHarvestWatchTarget = 'N';
+uint32_t gHarvestWatchStartMs = 0;
+
+// 见果即停 -> 编码器闭环小范围微调对中 -> 稳停击打状态机 (HV ALIGN)
+enum HarvestAlignState : uint8_t { HA_OFF, HA_SCAN, HA_PEEK, HA_NUDGE, HA_STRIKE };
+HarvestAlignState gAlignState = HA_OFF;
+uint32_t gAlignStateMs = 0;
+uint32_t gAlignBrakeMs = 0;
+bool gAlignBraking = false;
+int16_t gAlignScanPwm = 30;
+float gAlignStartMm = 0.0f;
+float gAlignMaxMm = 1200.0f;
+float gAlignOriginMm = 0.0f;
+float gAlignNudgeStartMm = 0.0f;
+float gAlignNudgeTargetMm = 0.0f;
+float gAlignYawDeg = 0.0f;
+bool gAlignUseImu = false;
+uint8_t gAlignSteps = 0;
+uint16_t gAlignLastSeq = 0;
+bool gAlignHasSeq = false;
+uint8_t gAlignConfirmStreak = 0;
+char gAlignConfirmTarget = 'N';
 
 // 串口实时遥测开关与节拍
 bool gStreamTelemetry = false;
@@ -98,6 +801,16 @@ void cancelHarvest() {
   gLaneBraking = false;
   gDualHarvest = HarvestDual{};
   gHarvestTrial = false;
+  gHarvestWatch = false;
+  gHarvestWatchHasSeq = false;
+  gHarvestWatchStreak = 0;
+  gHarvestWatchTarget = 'N';
+  gAlignState = HA_OFF;
+  gAlignBraking = false;
+  gAlignSteps = 0;
+  gAlignHasSeq = false;
+  gAlignConfirmStreak = 0;
+  gAlignConfirmTarget = 'N';
   gHarvestWheelActivity = 0;
   gHarvest = HarvestRun{};
   gTracker.setHarvestSpeedCap(-1);
@@ -112,8 +825,17 @@ void cancelAll() {
   cancelHarvest();
 }
 
-const HarvestFrame& harvestFrame() {
-  return (HARVEST_CAMERA_PORT == 2 ? gOpenMv.port2() : gOpenMv.port3()).harvest();
+const HarvestFrame& harvestFrame(uint32_t nowMs) {
+  const auto& f2 = gOpenMv.port2().harvest();
+  const auto& f3 = gOpenMv.port3().harvest();
+  const bool ok2 = f2.received && f2.stopMode && (nowMs - f2.rxMs <= HARVEST_FRAME_FRESH_MS);
+  const bool ok3 = f3.received && f3.stopMode && (nowMs - f3.rxMs <= HARVEST_FRAME_FRESH_MS);
+  if (HARVEST_CAMERA_PORT == 3) {
+    if (ok3 || !ok2) return f3;
+    return f2;
+  }
+  if (ok2 || !ok3) return f2;
+  return f3;
 }
 
 const HarvestFrame& sideFrame(uint8_t side) {
@@ -147,7 +869,7 @@ void armStopLane(uint32_t nowMs) {
 }
 
 void startStopLane(uint32_t nowMs) {
-  if (!stopCameraFresh(harvestFrame(), nowMs) || !gUltrasonics.allSampledOnce()) {
+  if (!stopCameraFresh(harvestFrame(nowMs), nowMs) || !gUltrasonics.allSampledOnce()) {
     Serial.println(F("[LANE_TEST] HV2 camera/ultrasonic not ready. Stays idle. Retry with HV LANE."));
     return;
   }
@@ -248,12 +970,238 @@ void updateDualLane(uint32_t nowMs) {
   }
 }
 
+void enterAlignPeek(uint32_t nowMs, bool brakeNow) {
+  gTracker.stop();
+  if (brakeNow) {
+    gMotors.brakeAll();
+    gAlignBraking = true;
+    gAlignBrakeMs = nowMs;
+  } else {
+    gMotors.stopAll();
+    gAlignBraking = false;
+  }
+  gAlignState = HA_PEEK;
+  gAlignStateMs = nowMs;
+  gAlignHasSeq = false;
+  gAlignConfirmStreak = 0;
+  gAlignConfirmTarget = 'N';
+}
+
+void updateHarvestAlign(uint32_t nowMs) {
+  const auto& frame = harvestFrame(nowMs);
+  const float odom = gEncoders.avgDistanceMm();
+  if (gAlignBraking && nowMs - gAlignBrakeMs >= HARVEST_END_BRAKE_MS) {
+    gMotors.stopAll();
+    gAlignBraking = false;
+  }
+  if (!stopCameraFresh(frame, nowMs) && gAlignState != HA_STRIKE) {
+    Serial.println(F("[HV_ALIGN] Camera signal lost -> stop"));
+    cancelHarvest();
+    gTracker.stop();
+    return;
+  }
+  if (gAlignState == HA_SCAN) {
+    if (gTracker.status().mode != MODE_TRACK_FWD) {
+      Serial.println(F("[HV_ALIGN] Reached end wall -> stop"));
+      cancelHarvest();
+      return;
+    }
+    if (odom - gAlignStartMm >= gAlignMaxMm) {
+      Serial.println(F("[HV_ALIGN] Max distance reached without green fruit -> stop"));
+      cancelHarvest();
+      gTracker.stop();
+      return;
+    }
+    // 一旦视野里出现有效绿果（任意位置 hasErr=true），立刻电磁刹停并转入静止微调！
+    if (frame.hasErr) {
+      gAlignYawDeg = gImu.isOnline(nowMs) ? gImu.yawDeg() : 0.0f;
+      gAlignUseImu = gImu.isOnline(nowMs);
+      gAlignOriginMm = odom;
+      gAlignSteps = 0;
+      Serial.print(F("[HV_ALIGN] GREEN_SEEN -> BRAKE mm="));
+      Serial.print(odom - gAlignStartMm, 0);
+      Serial.print(F(" errPx="));
+      Serial.print(frame.errPx);
+      Serial.print(F(" tgt="));
+      Serial.println(frame.target);
+      enterAlignPeek(nowMs, true);
+    }
+    return;
+  }
+  if (gAlignState == HA_PEEK) {
+    if (nowMs - gAlignStateMs >= 1800UL) {
+      Serial.print(F("[HV_ALIGN] PEEK_TIMEOUT steps="));
+      Serial.print(gAlignSteps);
+      Serial.print(F(" near=")); Serial.print(frame.nearFruit);
+      Serial.print(F(" tgt=")); Serial.print(frame.target);
+      Serial.print(F(" hasErr=")); Serial.print(frame.hasErr);
+      Serial.print(F(" errPx=")); Serial.println(frame.errPx);
+      cancelHarvest();
+      gTracker.stop();
+      return;
+    }
+    float maxSpd = 0.0f;
+    for (uint8_t i = 0; i < WHEEL_COUNT; ++i) {
+      maxSpd = max(maxSpd, fabs(gEncoders.speedMmPerSec(static_cast<WheelId>(i))));
+    }
+    if (nowMs - gAlignStateMs < 260UL || maxSpd > HARVEST_STOPPED_WHEEL_MMS) {
+      return;
+    }
+    const bool newFrame = !gAlignHasSeq || frame.seq != gAlignLastSeq;
+    if (!newFrame) {
+      return;
+    }
+    gAlignHasSeq = true;
+    gAlignLastSeq = frame.seq;
+    const bool confirmed = frame.nearFruit && frame.hasErr && (frame.target == 'H' || frame.target == 'L');
+    if (!confirmed) {
+      gAlignConfirmStreak = 0;
+      gAlignConfirmTarget = 'N';
+      return;
+    }
+    if (gAlignConfirmStreak == 0 || frame.target == gAlignConfirmTarget) {
+      gAlignConfirmTarget = frame.target;
+      ++gAlignConfirmStreak;
+    } else {
+      gAlignConfirmTarget = frame.target;
+      gAlignConfirmStreak = 1;
+    }
+    if (gAlignConfirmStreak < HARVEST_STOPPED_ALIGNED_FRAMES) {
+      return;
+    }
+    if (frame.aligned) {
+      const uint8_t strikeDeg = (gAlignConfirmTarget == 'H') ? HARVEST_WORK_HIGH_DEG : HARVEST_WORK_LOW_DEG;
+      Serial.print(F("[HV_ALIGN] CENTERED! fruit="));
+      Serial.print(gAlignConfirmTarget);
+      Serial.print(F(" errPx="));
+      Serial.print(frame.errPx);
+      Serial.print(F(" steps="));
+      Serial.print(gAlignSteps);
+      Serial.print(F(" -> STRIKE D35="));
+      Serial.print(strikeDeg);
+      Serial.println(F(" deg"));
+      gHarvestStrikeChannel = HARVEST_WORK_SERVO_CHANNEL;
+      gServos.triggerStrikeAt(HARVEST_WORK_SERVO_CHANNEL, strikeDeg, HARVEST_WORK_HOME_DEG, nowMs);
+      gAlignState = HA_STRIKE;
+      gAlignStateMs = nowMs;
+      return;
+    }
+    if (gAlignSteps >= 5 || fabs(odom - gAlignOriginMm) >= 200.0f) {
+      Serial.print(F("[HV_ALIGN] Max align steps/range reached (errPx="));
+      Serial.print(frame.errPx);
+      Serial.println(F(") -> stop"));
+      cancelHarvest();
+      gTracker.stop();
+      return;
+    }
+    // 像素偏差换算编码器毫米步长（实测 1.4 px/mm，取 0.80 阻尼防过冲，>0 前进，<0 后退）
+    float stepMm = (static_cast<float>(frame.errPx) / 1.4f) * 0.80f;
+    if (fabs(stepMm) < 8.0f) {
+      stepMm = (frame.errPx > 0) ? 8.0f : -8.0f;
+    }
+    stepMm = constrain(stepMm, -90.0f, 90.0f);
+    const auto& fUs = gUltrasonics.get(US_FRONT);
+    const auto& bUs = gUltrasonics.get(US_REAR);
+    if (stepMm > 0.0f && fUs.valid && fUs.filteredMm <= gTracker.params().frontStopMm + 20U) {
+      Serial.println(F("[HV_ALIGN] Front wall guard blocked forward nudge -> stop"));
+      cancelHarvest();
+      gTracker.stop();
+      return;
+    }
+    if (stepMm < 0.0f && bUs.valid && bUs.filteredMm <= gTracker.params().rearStopMm + 20U) {
+      Serial.println(F("[HV_ALIGN] Rear wall guard blocked reverse nudge -> stop"));
+      cancelHarvest();
+      gTracker.stop();
+      return;
+    }
+    ++gAlignSteps;
+    gAlignNudgeStartMm = odom;
+    gAlignNudgeTargetMm = stepMm;
+    gAlignState = HA_NUDGE;
+    gAlignStateMs = nowMs;
+    gAlignBraking = false;
+    Serial.print(F("[HV_ALIGN] NUDGE #"));
+    Serial.print(gAlignSteps);
+    Serial.print(F(" errPx="));
+    Serial.print(frame.errPx);
+    Serial.print(F(" -> stepMm="));
+    Serial.println(stepMm, 1);
+    return;
+  }
+  if (gAlignState == HA_NUDGE) {
+    const float moved = fabs(odom - gAlignNudgeStartMm);
+    const float stopAt = max(4.0f, fabs(gAlignNudgeTargetMm) - 3.0f);
+    if (moved >= stopAt || nowMs - gAlignStateMs >= 1600UL) {
+      Serial.print(F("[HV_ALIGN] NUDGE_END moved="));
+      Serial.print(odom - gAlignNudgeStartMm, 1);
+      Serial.println(F(" mm -> brake & peek"));
+      enterAlignPeek(nowMs, true);
+      return;
+    }
+    const int16_t cmdFwd = (gAlignNudgeTargetMm >= 0.0f) ? 36 : -36;
+    int16_t cmdTurn = 0;
+    if (gAlignUseImu && gImu.isOnline(nowMs)) {
+      const float yawErr = ImuSerial::wrapAngleDeg(gAlignYawDeg - gImu.yawDeg());
+      cmdTurn = constrain(-static_cast<int16_t>(gTracker.params().kpYawHold * yawErr), -20, 20);
+    }
+    gMotors.setTank(cmdFwd, cmdTurn);
+    return;
+  }
+  if (gAlignState == HA_STRIKE) {
+    if (nowMs - gAlignStateMs >= HARVEST_STRIKE_CYCLE_MS) {
+      gHarvestStrikeChannel = -1;
+      Serial.println(F("[HV_ALIGN] DONE! Strike & retract complete."));
+      cancelHarvest();
+      gTracker.stop();
+    }
+  }
+}
+
 void updateHarvest(uint32_t nowMs) {
+  if (gAlignState != HA_OFF) {
+    updateHarvestAlign(nowMs);
+    return;
+  }
+  if (gHarvestWatch) {
+    const auto& frame = harvestFrame(nowMs);
+    if (nowMs - gHarvestWatchStartMs >= 15000UL) {
+      Serial.println(F("[HV_HIT] Timeout (15s) without aligned target -> disarmed"));
+      gHarvestWatch = false;
+      return;
+    }
+    if (stopCameraFresh(frame, nowMs)) {
+      const bool newFrame = !gHarvestWatchHasSeq || frame.seq != gHarvestWatchLastSeq;
+      if (newFrame) {
+        gHarvestWatchHasSeq = true;
+        gHarvestWatchLastSeq = frame.seq;
+        const bool ok = frame.nearFruit && frame.aligned && (frame.target == 'H' || frame.target == 'L');
+        if (ok && (gHarvestWatchStreak == 0 || frame.target == gHarvestWatchTarget)) {
+          gHarvestWatchTarget = frame.target;
+          if (++gHarvestWatchStreak >= HARVEST_STOPPED_ALIGNED_FRAMES) {
+            const uint8_t strikeDeg = (gHarvestWatchTarget == 'H') ? HARVEST_WORK_HIGH_DEG : HARVEST_WORK_LOW_DEG;
+            Serial.print(F("[HV_HIT] LOCKED fruit="));
+            Serial.print(gHarvestWatchTarget);
+            Serial.print(F(" seq="));
+            Serial.print(frame.seq);
+            Serial.print(F(" -> STRIKE D35="));
+            Serial.print(strikeDeg);
+            Serial.println(F(" deg (auto-retract 150)"));
+            gServos.triggerStrikeAt(HARVEST_WORK_SERVO_CHANNEL, strikeDeg, HARVEST_WORK_HOME_DEG, nowMs);
+            gHarvestWatch = false;
+          }
+        } else {
+          gHarvestWatchStreak = 0;
+          gHarvestWatchTarget = 'N';
+        }
+      }
+    }
+    return;
+  }
   if (gDualLane) {
     updateDualLane(nowMs);
     return;
   }
-  const auto& frame = harvestFrame();
+  const auto& frame = harvestFrame(nowMs);
   const float odom = gEncoders.avgDistanceMm();
   if (gStopLane) {
     if (gTracker.status().mode != MODE_TRACK_FWD) {
@@ -299,15 +1247,16 @@ void updateHarvest(uint32_t nowMs) {
   }
   const auto& front = gUltrasonics.get(US_FRONT);
   const uint32_t minimumFrontMm = static_cast<uint32_t>(gTracker.params().frontStopMm) + HARVEST_END_RESERVE_MM;
+  // 前方开阔超量程 (rawMm==0 / !valid) 也属于安全无障，仅在距端头 <= minimumFrontMm 时禁止出杆
   const bool frontClear = front.lastUpdateMs != 0 && nowMs - front.lastUpdateMs <= HARVEST_FRAME_FRESH_MS &&
-      front.rawMm > minimumFrontMm && front.rawMm <= US_MAX_VALID_MM &&
+      (front.rawMm == 0 || front.rawMm > minimumFrontMm) &&
       (!front.valid || front.filteredMm > minimumFrontMm);
   const bool encoderFresh = gEncoders.lastSampleMs() != 0 &&
       nowMs - gEncoders.lastSampleMs() <= 150;
+  const bool wheelsObserved = gHarvestWheelActivity == (1U << WHEEL_COUNT) - 1;
+  const bool mayStrike = HARVEST_WORK_READY && frontClear && encoderFresh && wheelsObserved;
   if (station != nullptr) {
-    const bool wheelsObserved = gHarvestWheelActivity == (1U << WHEEL_COUNT) - 1;
-    gHarvest.update(*station, inLane, lane, odom, maxSpeed,
-                    HARVEST_WORK_READY && frontClear && encoderFresh && wheelsObserved, frame, nowMs);
+    gHarvest.update(*station, inLane, lane, odom, maxSpeed, mayStrike, frame, nowMs);
   }
   const auto after = gHarvest.state();
   const bool trialCameraLost = gHarvestTrial && !stopCameraFresh(frame, nowMs);
@@ -337,7 +1286,11 @@ void updateHarvest(uint32_t nowMs) {
     Serial.print(F(" mm="));
     Serial.print(gHarvest.laneDistanceMm(), 0);
     Serial.print(F(" fruit="));
-    Serial.println(gHarvest.target());
+    Serial.print(gHarvest.target());
+    Serial.print(F(" ok="));
+    Serial.print(frontClear ? 'F' : '-');
+    Serial.print(encoderFresh ? 'E' : '-');
+    Serial.println(wheelsObserved ? 'W' : '-');
     if (after == HarvestRun::STRIKE) {
       gHarvestStrikeChannel = HARVEST_WORK_SERVO_CHANNEL;
       gServos.triggerStrikeAt(HARVEST_WORK_SERVO_CHANNEL,
@@ -424,7 +1377,8 @@ void printHelp() {
   Serial.println(F("  BAUD <rate>          : Switch Serial1 baud rate online (e.g. 115200 or 9600)"));
   Serial.println(F("  W <target> <pwm> [ms]: Bench test motor (target: fl|rl|fr|rr|l|r|all)"));
   Serial.println(F("  ST <pwm> [ms]        : Test mecanum strafe (+pwm=RIGHT, -pwm=LEFT, default 600ms)"));
-  Serial.println(F("  SV [zero|off|test|ld|rd|lu|ru|32..35] [deg]: 4-servo zero(90), dir test & control"));
+  Serial.println(F("  SV [home|hitl|hith|off|35 <deg>]: Servo retract/strike/control (D35=work servo)"));
+  Serial.println(F("  HV [ALIGN [pwm] [mm]|HIT|RUN|LANE]: See-stop-align-strike / stationary / 1-tree / lane"));
   Serial.println(F("  MV / MVRAW / MVLOG   : Check OpenMV (Serial2/3) status / sniff raw bytes / toggle live log"));
   Serial.println(F("  SCALE <wheel> <val>  : Trim single wheel PWM scale (fl|rl|fr|rr, 0.50..1.30)"));
   Serial.println(F("  E / EC               : Print 4-wheel encoder counts/speed / Clear encoder counts"));
@@ -582,7 +1536,7 @@ void printTelemetry(uint32_t nowMs) {
     Serial.print(F("mm/s D=")); Serial.print(gEncoders.avgDistanceMm(), 0);
     Serial.print(F("mm"));
   }
-  const auto& obs = harvestFrame();
+  const auto& obs = harvestFrame(nowMs);
   Serial.print(F(" | HV mm=")); Serial.print(gHarvest.laneDistanceMm(), 0);
   Serial.print(' '); Serial.print(HarvestRun::stateName(gHarvest.state()));
   Serial.print(F(" seq="));
@@ -592,6 +1546,9 @@ void printTelemetry(uint32_t nowMs) {
     Serial.print(F(" near=")); Serial.print(obs.nearFruit);
     Serial.print(F(" target=")); Serial.print(obs.target);
     Serial.print(F(" align=")); Serial.print(obs.aligned);
+    if (obs.hasErr) {
+      Serial.print(F(" errPx=")); Serial.print(obs.errPx);
+    }
     Serial.print(F(" age=")); Serial.print(nowMs - obs.rxMs);
   } else {
     Serial.print(F("---"));
@@ -854,18 +1811,69 @@ void processCommandLine(char* line) {
         armDualLane(nowMs);
         return;
       }
+      if (strcmp(action, "align") == 0) {
+        char* pwmStr = strtok(nullptr, " 	");
+        char* distStr = strtok(nullptr, " 	");
+        const long pwm = pwmStr ? atol(pwmStr) : 30L;
+        const long dist = distStr ? atol(distStr) : 1200L;
+        if (pwm < 15 || pwm > 80 || dist < 100 || dist > 2500) {
+          Serial.println(F("Usage: HV ALIGN [pwm 15..80, def 30] [max mm 100..2500, def 1200]"));
+          return;
+        }
+        if (!HARVEST_WORK_READY) {
+          Serial.println(F("[HV_ALIGN] Servo angles unset"));
+          return;
+        }
+        const auto& frame = harvestFrame(nowMs);
+        if (!stopCameraFresh(frame, nowMs)) {
+          Serial.println(F("[HV_ALIGN] No fresh HV2/HV3 frames on camera"));
+          return;
+        }
+        cancelAll();
+        gServos.retractAt(HARVEST_WORK_SERVO_CHANNEL, HARVEST_WORK_HOME_DEG);
+        gAlignScanPwm = static_cast<int16_t>(pwm);
+        gAlignStartMm = gEncoders.avgDistanceMm();
+        gAlignMaxMm = static_cast<float>(dist);
+        gAlignState = HA_SCAN;
+        gAlignStateMs = nowMs;
+        gTracker.setHarvestSpeedCap(gAlignScanPwm);
+        gTracker.setSingleLaneRawEnd(true);
+        gTracker.startForward(nowMs);
+        Serial.print(F("[HV_ALIGN] Start see-stop-align-strike (pwm="));
+        Serial.print(gAlignScanPwm);
+        Serial.print(F(", maxMm="));
+        Serial.print(dist);
+        Serial.println(')');
+        return;
+      }
+      if (strcmp(action, "hit") == 0) {
+        if (!HARVEST_WORK_READY) {
+          Serial.println(F("[HV_HIT] Servo angles unset"));
+          return;
+        }
+        cancelAll();
+        gTracker.stop();
+        gServos.retractAt(HARVEST_WORK_SERVO_CHANNEL, HARVEST_WORK_HOME_DEG);
+        gHarvestWatch = true;
+        gHarvestWatchHasSeq = false;
+        gHarvestWatchStreak = 0;
+        gHarvestWatchTarget = 'N';
+        gHarvestWatchStartMs = nowMs;
+        Serial.println(F("[HV_HIT] Stationary see-and-strike armed (wheels IDLE). Waiting for HV2 aligned..."));
+        return;
+      }
     }
     char* pwmStr = strtok(nullptr, " \t");
     char* distStr = strtok(nullptr, " \t");
     if (action != nullptr) toLowerStr(action);
-    const long pwm = pwmStr ? atol(pwmStr) : 0;
-    const long dist = distStr ? atol(distStr) : 0;
+    const long pwm = pwmStr ? atol(pwmStr) : HARVEST_SCAN_PWM;
+    const long dist = distStr ? atol(distStr) : 1200L;
     if (action == nullptr || strcmp(action, "run") != 0 ||
-        pwm < 1 || pwm > 45 || dist < 50 || dist > 600) {
-      Serial.println(F("Usage: HV LANE | HV DUAL | HV RUN <pwm 1..45> <max mm 50..600>"));
+        pwm < 1 || pwm > 80 || dist < 50 || dist > 2500) {
+      Serial.println(F("Usage: HV HIT | HV LANE | HV DUAL | HV RUN [pwm 1..80, def 32] [max mm 50..2500, def 1200]"));
       return;
     }
-    const auto& frame = harvestFrame();
+    const auto& frame = harvestFrame(nowMs);
     if (!stopCameraFresh(frame, nowMs)) {
       Serial.println(F("[HV] No fresh HV2 frames on the configured camera"));
       return;
@@ -880,7 +1888,11 @@ void processCommandLine(char* line) {
     gTracker.setHarvestSpeedCap(gHarvestTrialPwm);
     gTracker.setSingleLaneRawEnd(true);
     gTracker.startForward(nowMs);
-    Serial.println(F("[HV] Stop-and-strike trial for one tree"));
+    Serial.print(F("[HV] Stop-and-strike trial for one tree (pwm="));
+    Serial.print(gHarvestTrialPwm);
+    Serial.print(F(", maxMm="));
+    Serial.print(dist);
+    Serial.println(')');
   } else if (strcmp(tok0, "g") == 0) {
     cancelAll();
     gTracker.startForward(nowMs);
@@ -939,6 +1951,9 @@ void processCommandLine(char* line) {
   } else if (strcmp(tok0, "ur") == 0) {
     cancelAll();
     gMission.startLaneChange(false, nowMs);
+  } else if (strcmp(tok0, "sc") == 0) {
+    cancelAll();
+    gMission.startStrafeCrossTest(nowMs);
   } else if (strcmp(tok0, "m") == 0) {
     cancelAll();
     char* t1 = strtok(nullptr, " \t");
@@ -1099,6 +2114,16 @@ void processCommandLine(char* line) {
       } else {
         Serial.println(F("[ERR] Unknown servo. Use ld|rd|lu|ru|32..35|all"));
       }
+      return;
+    }
+    if (strcmp(t1, "hitl") == 0) {
+      gServos.triggerStrikeAt(
+          HARVEST_WORK_SERVO_CHANNEL, HARVEST_WORK_LOW_DEG, HARVEST_WORK_HOME_DEG, nowMs);
+      return;
+    }
+    if (strcmp(t1, "hith") == 0) {
+      gServos.triggerStrikeAt(
+          HARVEST_WORK_SERVO_CHANNEL, HARVEST_WORK_HIGH_DEG, HARVEST_WORK_HOME_DEG, nowMs);
       return;
     }
     if (strcmp(t1, "hit") == 0) {
@@ -1280,7 +2305,7 @@ void setup() {
   gOpenMv.begin(OPENMV_BAUD_RATE);
   gServos.begin();
   gTracker.begin(&gMotors, &gUltrasonics, &gImu);
-  gMission.begin(&gMotors, &gUltrasonics, &gEncoders, &gImu, &gTracker);
+  gMission.begin(&gMotors, &gUltrasonics, &gEncoders, &gImu, &gTracker, &gOpenMv);
 
   Serial.begin(SERIAL_BAUD_RATE);
   delay(200);
@@ -1317,6 +2342,14 @@ void setup() {
     gLaunchMode = 4;
     gLaunchAtMs = millis() + AUTO_START_DELAY_MS;
     Serial.print(F("[ARM] Single-lane corridor tracking starting in "));
+    Serial.print(AUTO_START_DELAY_MS);
+    Serial.println(F(" ms... (send X/Space to cancel)"));
+  } else if (autoStartMode == 7) {
+    gServos.retractAll(150);  // 发车前先收回 D35(150°)
+    gArmedCountdown = true;
+    gLaunchMode = 7;
+    gLaunchAtMs = millis() + AUTO_START_DELAY_MS;
+    Serial.print(F("[ARM] Single cross-ridge STRAFE test starting in "));
     Serial.print(AUTO_START_DELAY_MS);
     Serial.println(F(" ms... (send X/Space to cancel)"));
   } else {
@@ -1356,6 +2389,8 @@ void loop() {
       }
       gTracker.startForward(nowMs);
       Serial.println(F("[TRACK] 启动脱机单垄居中循迹（双超声居中 + HWT101CT 锁直，到端头停稳）"));
+    } else if (gLaunchMode == 7) {
+      gMission.startStrafeCrossTest(nowMs);
     } else {
       gMission.startFullMatch(gLaunchLanes, nowMs);
     }
@@ -1408,3 +2443,4 @@ void loop() {
     printTelemetry(nowMs);
   }
 }
+#endif  // CHASSIS_SLIM_ACTIVE

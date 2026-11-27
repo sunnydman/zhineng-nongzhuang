@@ -28,15 +28,24 @@ struct OpenMvFrame {
   uint32_t rxMs        = 0;    // Mega 本地收到该帧的时间戳 (ms)
 };
 
+struct CarpetFrame {
+  bool received      = false;
+  uint16_t seq       = 0;
+  bool carpet        = false;  // true=检测到毛毯，false=平地
+  uint8_t ratioPct   = 0;      // ROI 内毛毯像素占比 (0..100%)
+  uint32_t rxMs      = 0;      // Mega 本地收到该帧的时间戳 (ms)
+};
+
 class OpenMvPort {
  public:
   void begin(HardwareSerial* port, const char* tag, uint32_t baud = OPENMV_BAUD_RATE);
-  // 排空串口并解析新帧；若本轮收到至少 1 帧合法 MV1 返回 true
+  // 排空串口并解析新帧；若本轮收到至少 1 帧合法 MV1/CP1 返回 true
   bool update(uint32_t nowMs, bool logPackets = false);
 
   bool isOnline(uint32_t nowMs) const;
   const OpenMvFrame& latest() const { return latest_; }
   const HarvestFrame& harvest() const { return harvest_; }
+  const CarpetFrame& carpet() const { return carpet_; }
   const char* tag() const { return tag_; }
   uint32_t rawByteCount() const { return rawBytes_; }
   uint32_t validPacketCount() const { return validPkts_; }
@@ -60,6 +69,7 @@ class OpenMvPort {
 
   OpenMvFrame latest_{};
   HarvestFrame harvest_{};
+  CarpetFrame carpet_{};
   uint32_t rawBytes_ = 0;
   uint32_t validPkts_ = 0;
   uint32_t badCrcPkts_ = 0;

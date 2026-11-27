@@ -25,6 +25,7 @@ class EncoderArray {
   float speedMmPerSec(WheelId wheel) const;
 
   float avgDistanceMm() const;
+  float strafeDistanceMm() const;
   float avgSpeedMmPerSec() const;
   bool anyActivity() const;
   uint32_t lastSampleMs() const { return lastSampleMs_; }

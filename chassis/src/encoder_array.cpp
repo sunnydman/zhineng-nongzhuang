@@ -167,6 +167,14 @@ float EncoderArray::avgDistanceMm() const {
   return sum * 0.25f;
 }
 
+float EncoderArray::strafeDistanceMm() const {
+  // 麦轮向右平移时 FL+, RL-, FR-, RR+（MECANUM_STRAFE_INVERT 时取反）
+  float raw = (distanceMm(WHEEL_FL) - distanceMm(WHEEL_RL) -
+               distanceMm(WHEEL_FR) + distanceMm(WHEEL_RR)) * 0.25f;
+  float signedMm = MECANUM_STRAFE_INVERT ? -raw : raw;
+  return signedMm * MECANUM_STRAFE_SCALE;
+}
+
 float EncoderArray::avgSpeedMmPerSec() const {
   float sum = 0.0f;
   for (uint8_t i = 0; i < WHEEL_COUNT; ++i) {

@@ -9,6 +9,7 @@
 #include "encoder_array.h"
 #include "imu_serial.h"
 #include "motor_driver.h"
+#include "openmv_serial.h"
 #include "tracker.h"
 #include "ultrasonic_array.h"
 
@@ -23,7 +24,9 @@ enum MissionState : uint8_t {
   MS_ALIGN_START,          // 发车前原地麦轮微横移对中（锁死 0° 航向，先对齐左侧 76mm 再出库）
   MS_EXIT_TO_TOP,          // 出启动区，沿左通道(+Y)串级限幅贴左围栏直达顶围栏(Ch7 端头)
   MS_SETTLE_BEFORE_ENTER,
-  MS_TURN_ENTER_FIRST,     // 前向弧线右转 90° 进入 Ch7 (+X)
+  MS_P1_SHIFT_RIGHT,       // L0 末端 P1 自旋前单向微右移拉开左墙，防止自旋左端碰墙
+  MS_SETTLE_BEFORE_TURN_ENTER,
+  MS_TURN_ENTER_FIRST,     // 原地右转 90° 进入 Ch7 (+X)
   MS_SETTLE_AFTER_ENTER,
   MS_TRACK_LANE,           // 沿当前垄沟居中行驶至端头围栏
   MS_SETTLE_BEFORE_TURN1,
@@ -82,7 +85,8 @@ class MissionController {
       UltrasonicArray* sensors,
       EncoderArray* encoders,
       ImuSerial* imu,
-      CorridorTracker* tracker);
+      CorridorTracker* tracker,
+      OpenMvManager* openmv = nullptr);
 
   void abort();
   bool isActive() const { return state_ != MS_IDLE; }
@@ -100,6 +104,9 @@ class MissionController {
   // 动作 2：单独执行一次完整端头 U 形换垄（弧线转 90° -> 超声波边沿+编码器对中跨垄 -> 弧线转 90°）
   void startLaneChange(bool turnLeft, uint32_t nowMs);
 
+  // 动作 2B：单独执行一次完整向右平移跨垄（自动识别左右端头外墙 + 右 OpenMV 毛毯/平地切换 + 刹停）
+  void startStrafeCrossTest(uint32_t nowMs);
+
   // 动作 3：多垄蛇形自动遍历（例如 7 垄，首端头左/右转，后续左右交替）
   void startSnakeMission(uint8_t totalLanes, bool firstTurnLeft, uint32_t nowMs);
 
@@ -114,6 +121,7 @@ class MissionController {
   CrossPhase crossPhase() const { return crossPhase_; }
   uint8_t currentLane() const { return currentLane_; }
   uint8_t totalLanes() const { return totalLanes_; }
+  float nominalHeadingDeg() const { return nominalHeadingDeg_; }
 
   static const char* stateName(MissionState s);
   static const char* crossPhaseName(CrossPhase p);
@@ -125,6 +133,7 @@ class MissionController {
     JOB_L_TEST,
     JOB_TURN_ONLY,
     JOB_LANE_CHANGE,
+    JOB_STRAFE_TEST,
     JOB_SNAKE,
     JOB_FULL_MATCH
   };
@@ -136,14 +145,18 @@ class MissionController {
   bool stepAlignStart(uint32_t nowMs);
   bool stepTurn(uint32_t nowMs);
   bool stepExitToTop(uint32_t nowMs);
+  bool stepP1ShiftRight(uint32_t nowMs);
   bool stepCrossRidge(uint32_t nowMs);
+  bool stepCrossStrafe(uint32_t nowMs);
   bool stepEnterStartZone(uint32_t nowMs);
+  bool isRightCarpetDetected(uint32_t nowMs, bool* camOnline = nullptr) const;
 
   MotorDriver* motors_ = nullptr;
   UltrasonicArray* sensors_ = nullptr;
   EncoderArray* encoders_ = nullptr;
   ImuSerial* imu_ = nullptr;
   CorridorTracker* tracker_ = nullptr;
+  OpenMvManager* openmv_ = nullptr;
   MissionParams params_;
 
   JobKind job_ = JOB_NONE;
@@ -178,6 +191,8 @@ class MissionController {
   uint32_t crossCenterStartMs_ = 0;
   float crossTotalStartDistMm_ = 0.0f;
   float crossCenterStartDistMm_ = 0.0f;
+  bool strafeCarpetMode_ = false;
+  uint8_t carpetCrossUsed_ = 0;
   float homeStartDistMm_ = 0.0f;
   uint8_t frontStopStreak_ = 0;
   uint32_t lastFrontMs_ = 0;

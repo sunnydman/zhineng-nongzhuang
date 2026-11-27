@@ -14,4 +14,5 @@ Desktop.ini
 .pio/
 .vscode/
 __pycache__/
+compile_commands.json
 数据集/

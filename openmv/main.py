@@ -28,7 +28,10 @@ def main():
             near, height, aligned, reason, target = detector.update(greens, yellows, tree, recovered, white_risk)
             now = time.ticks_ms()
             if uart is not None and time.ticks_diff(now, last_send) >= cfg.SEND_PERIOD_MS:
-                packet = encode_harvest(seq, near, height, aligned, cfg.HARVEST_STOP_MODE)
+                err_px = None
+                if target is not None and reason in ("AXIS", "CENTER", "WAIT"):
+                    err_px = target[4] - cfg.HARVEST_CENTER_X_PX
+                packet = encode_harvest(seq, near, height, aligned, cfg.HARVEST_STOP_MODE, err_px)
                 if uart.write(packet) != len(packet):
                     raise OSError("UART short write")
                 seq = (seq + 1) & 0xFFFF

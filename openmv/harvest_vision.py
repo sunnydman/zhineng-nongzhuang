@@ -134,7 +134,13 @@ class HarvestVision:
             if not near_greens and white_risk:
                 self.reset_tracking()
                 return near, "N", False, "WHITE", None
-        target = near_greens[0] if len(near_greens) == 1 else None
+        if cfg.HARVEST_STOP_MODE and len(near_greens) > 1:
+            # 画面同时出现 >=2 颗近距青果时，优先选离视觉中心线最近的（避免整帧判 MULTI 漏打）
+            target = min(near_greens, key=lambda b: (abs(b[4] - cfg.HARVEST_CENTER_X_PX), -b[6]))
+            candidate_count = 1
+        else:
+            target = near_greens[0] if len(near_greens) == 1 else None
+            candidate_count = len(near_greens)
         height = self.height(target) if target is not None else "N"
         if height == "N":
             target = None
@@ -146,7 +152,7 @@ class HarvestVision:
         blocked = white_blocked or (
             target is not None and overlaps_yellow(target, yellows, cfg.STRIKE_YELLOW_MARGIN_PX))
         stable = self.tracker.update(None if blocked else target)
-        reason = self.judge.update("T" if stable else "W", target, len(near_greens), blocked)
+        reason = self.judge.update("T" if stable else "W", target, candidate_count, blocked)
         if reason != "ALLOW":
             return near, "N", False, "WHITE" if white_blocked else reason, target
         if cfg.HARVEST_STOP_MODE:
