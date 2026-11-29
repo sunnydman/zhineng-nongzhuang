@@ -6,7 +6,7 @@
 
 #include <Arduino.h>
 #include "config.h"
-#include "harvest_run.h"
+#include "harvest_frame.h"
 
 // ============================================================================
 // 单路 OpenMV 串口接收与 MV1 协议解析器
