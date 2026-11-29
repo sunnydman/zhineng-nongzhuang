@@ -24,21 +24,25 @@ def main():
         while True:
             clock.tick()
             img = sensor.snapshot()
-            greens, yellows, tree = detect_frame(img, detector)
-            near, height, aligned, reason, target = detector.update(greens, yellows, tree)
+            greens, yellows, tree, recovered, white_risk = detect_frame(img, detector)
+            near, height, aligned, reason, target = detector.update(greens, yellows, tree, recovered, white_risk)
             now = time.ticks_ms()
             if uart is not None and time.ticks_diff(now, last_send) >= cfg.SEND_PERIOD_MS:
-                packet = encode_harvest(seq, near, height, aligned, cfg.HARVEST_STOP_MODE)
+                err_px = None
+                if target is not None and reason in ("AXIS", "CENTER", "WAIT"):
+                    err_px = target[4] - cfg.HARVEST_CENTER_X_PX
+                packet = encode_harvest(seq, near, height, aligned, cfg.HARVEST_STOP_MODE, err_px)
                 if uart.write(packet) != len(packet):
                     raise OSError("UART short write")
                 seq = (seq + 1) & 0xFFFF
                 last_send = now
             if cfg.DRAW:
-                draw(img, greens, yellows, target, near, height, aligned, reason)
+                draw(img, greens, yellows, target, near, height, aligned, reason, recovered, white_risk)
             if time.ticks_diff(now, last_print) >= cfg.PRINT_PERIOD_MS:
-                print("HV tree=%d near=%d target=%s aligned=%d reason=%s fps=%.1f G=%s Y=%s" % (
+                print("HV tree=%d near=%d target=%s aligned=%d reason=%s fps=%.1f G=%s Y=%s R=%s W=%s" % (
                     tree, near, height, aligned, reason, clock.fps(),
-                    [blob[2:] for blob in greens], [blob[2:] for blob in yellows]))
+                    [blob[2:] for blob in greens], [blob[2:] for blob in yellows],
+                    [blob[2:] for blob in recovered], [blob[2:] for blob in white_risk]))
                 last_print = now
     except Exception as exc:
         if uart is not None:

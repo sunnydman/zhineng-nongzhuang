@@ -122,14 +122,14 @@
 | [L314-L316](include/config.h#L314-L316) | `DEFAULT_VEL_KP` / `DEFAULT_VEL_KI` | `0.10f` / `0.25f` | `vkp` / `vki` | 速度环 PI 增益 |
 | [L378-L380](include/config.h#L378-L380) | `VEL_INTEGRAL_LIMIT` / `VEL_FAULT_MS` | `95.0f` / `450` | 需重烧 | 积分抗饱和限幅 / 编码器断线保护时长 |
 
-### 7. 四路击打舵机角度与超时
+### 7. 左上工作舵机（`D35`）与单边疏果配置
+- 视觉停车疏果专属配置见 [`include/harvest_config.h`](include/harvest_config.h)（`HARVEST_CAMERA_PORT`、工位窗口、`HARVEST_WORK_HOME_DEG = 150` / `HIGH_DEG = 45` / `LOW_DEG = 60`）。
+
 | 行号 | 参数名 | 当前值 | 串口 `SET` | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| [L347-L349](include/config.h#L347-L349) | `SERVO_LD_IDLE_DEG` / `STRIKE_DEG` | `30` / `170` | 需重烧 | 左低（D32）收回角 / 外扩击打角（+140°） |
-| [L350-L352](include/config.h#L350-L352) | `SERVO_RD_IDLE_DEG` / `STRIKE_DEG` | `150` / `10` | 需重烧 | 右低（D33）收回角 / 外扩击打角（-140°） |
-| [L353-L355](include/config.h#L353-L355) | `SERVO_LU_IDLE_DEG` / `STRIKE_DEG` | `150` / `15` | 需重烧 | 左高（D34）收回角 / 外扩击打角（-135°） |
-| [L356-L358](include/config.h#L356-L358) | `SERVO_RU_IDLE_DEG` / `STRIKE_DEG` | `30` / `165` | 需重烧 | 右高（D35）收回角 / 外扩击打角（+135°） |
-| [L359-L361](include/config.h#L359-L361) | `SERVO_STRIKE_HOLD_MS` | `480` | 需重烧 | 外扩击打保持时长（ms），到位自动收回 |
+| [L331-L332](include/config.h#L331-L332) | `SERVO_ONLY_D35` | `true` | 需重烧 | 仅启用通道 3（`D35` 左上工作舵机），不挂载 D32~D34 |
+| [L359-L361](include/config.h#L359-L361) | `SERVO_RU_IDLE_DEG` / `STRIKE_DEG` | `150` / `60` | 需重烧 | 通道 3（`D35`）初始收回角 `150°` / 默认下方果角 `60°`（上方果 `45°` 见 `harvest_config.h`） |
+| [L362-L363](include/config.h#L362-L363) | `SERVO_STRIKE_HOLD_MS` | `300` | 需重烧 | `150°→45°/60°` 刚到位即刻收回时长（ms） |
 
 ### 8. 超声波与串口遥测（一般无需常改）
 | 行号 | 参数名 | 当前值 | 说明 |

@@ -20,6 +20,8 @@ void CorridorTracker::begin(MotorDriver* motors, UltrasonicArray* sensors, ImuSe
 }
 
 void CorridorTracker::stop() {
+  harvestHold_ = false;
+  harvestBraking_ = false;
   status_.mode = MODE_IDLE;
   status_.wallMode = WALL_NONE;
   status_.errMm = 0;
@@ -31,6 +33,38 @@ void CorridorTracker::stop() {
   resetController();
   if (motors_ != nullptr) {
     motors_->stopAll();
+  }
+}
+
+void CorridorTracker::setHarvestHold(bool hold, uint32_t nowMs) {
+  if (hold != harvestHold_) {
+    harvestHold_ = hold;
+    harvestBraking_ = hold;
+    harvestBrakeMs_ = nowMs;
+    smoothSpeedPwm_ = 0.0f;
+    lastSpeedRampMs_ = 0;
+    status_.cmdForward = 0;
+    status_.cmdTurn = 0;
+    if (hold) {
+      motors_->brakeAll();
+    } else {
+      motors_->stopAll();
+    }
+  }
+  if (harvestBraking_ && nowMs - harvestBrakeMs_ >= HARVEST_END_BRAKE_MS) {
+    motors_->stopAll();
+    harvestBraking_ = false;
+  }
+}
+
+void CorridorTracker::setHarvestPause(bool paused) {
+  harvestHold_ = paused;
+  harvestBraking_ = false;
+  if (paused) {
+    smoothSpeedPwm_ = 0.0f;
+    lastSpeedRampMs_ = 0;
+    status_.cmdForward = 0;
+    status_.cmdTurn = 0;
   }
 }
 
@@ -92,6 +126,8 @@ void CorridorTracker::resetController() {
   smoothSpeedPwm_ = 0.0f;
   lastSpeedRampMs_ = 0;
   singleWallOverrideMm_ = 0;
+  leadStopOverrideMm_ = 0;
+  speedOverridePwm_ = 0;
 }
 
 int16_t CorridorTracker::rampSpeed(int16_t targetPwm, uint32_t nowMs) {
@@ -142,6 +178,9 @@ void CorridorTracker::update(uint32_t nowMs) {
 }
 
 void CorridorTracker::runTracking(uint32_t nowMs, bool forward) {
+  if (harvestHold_) {
+    return;
+  }
   if (!sensors_->allSampledOnce()) {
     motors_->stopAll();
     return;
@@ -156,12 +195,19 @@ void CorridorTracker::runTracking(uint32_t nowMs, bool forward) {
   // 1. 端头围栏减速与停车判定（带入口屏蔽 + 连续 2 帧防抖，杜绝单帧杂波误停）
   // --------------------------------------------------------------------------
   const auto& lead = forward ? f : b;
-  const uint16_t stopMm = forward ? params_.frontStopMm : params_.rearStopMm;
-  const uint16_t slowMm = forward ? params_.frontSlowMm : (params_.rearStopMm + 320U);
+  const uint16_t baseStopMm = forward ? params_.frontStopMm : params_.rearStopMm;
+  const uint16_t stopMm = (leadStopOverrideMm_ > 0) ? leadStopOverrideMm_ : baseStopMm;
+  const uint16_t fwdSlowMm = (speedOverridePwm_ > params_.basePwm)
+                                 ? max(params_.frontSlowMm, DEFAULT_FAST_L_SLOW_MM)
+                                 : params_.frontSlowMm;
+  const uint16_t slowMm = forward ? fwdSlowMm : (stopMm + 320U);
 
-  if ((nowMs - trackStartMs_) >= LANE_END_GUARD_MS && lead.lastUpdateMs != lastLeadUpdateMs_) {
+  const bool rawEnd = forward && singleLaneRawEnd_;
+  if ((rawEnd || (nowMs - trackStartMs_) >= LANE_END_GUARD_MS) && lead.lastUpdateMs != lastLeadUpdateMs_) {
     lastLeadUpdateMs_ = lead.lastUpdateMs;
-    if (lead.valid && lead.filteredMm <= stopMm) {
+    const bool reached = rawEnd ? (lead.rawMm >= US_MIN_VALID_MM && lead.rawMm <= stopMm)
+                                : (lead.valid && lead.filteredMm <= stopMm);
+    if (reached) {
       if (endStopStreak_ < 255) {
         endStopStreak_++;
       }
@@ -179,13 +225,14 @@ void CorridorTracker::runTracking(uint32_t nowMs, bool forward) {
     Serial.print(F("[TRACK] 到达"));
     Serial.print(forward ? F("前方") : F("后方"));
     Serial.print(F("停机距离: "));
-    Serial.print(lead.filteredMm);
+    Serial.print(rawEnd ? lead.rawMm : lead.filteredMm);
     Serial.println(F(" mm -> 已停稳"));
     return;
   }
 
   // 进入减速区后线性降速至 slowPwm，减小停机惯性滑行误差（倒车采用专用稳速，防止高速甩尾画龙）
-  const int16_t cruisePwm = forward ? params_.basePwm : min(params_.basePwm, DEFAULT_REVERSE_PWM);
+  const int16_t fwdCruise = (speedOverridePwm_ > 0) ? speedOverridePwm_ : params_.basePwm;
+  const int16_t cruisePwm = forward ? fwdCruise : min(params_.basePwm, DEFAULT_REVERSE_PWM);
   int16_t speedMag = cruisePwm;
   if (lead.valid && lead.filteredMm < slowMm && slowMm > stopMm) {
     int32_t span = static_cast<int32_t>(slowMm - stopMm);
@@ -206,9 +253,9 @@ void CorridorTracker::runTracking(uint32_t nowMs, bool forward) {
   const uint16_t singleWallTargetMm =
       (singleWallOverrideMm_ > 0) ? singleWallOverrideMm_ : params_.singleWallMm;
   if (leftValid && rightValid) {
-    // 双侧都有垄壁/围栏：以左右等距为中线（自动适应 ±5% 沟宽公差）
+    // 双侧都有垄壁/围栏：以 (L - R) / 2 为真实偏心毫米数，与单墙误差同量纲，顺滑锁中线并自适应 ±5% 沟宽公差
     wallMode = WALL_BOTH;
-    errMm = static_cast<int16_t>(l.filteredMm) - static_cast<int16_t>(r.filteredMm);
+    errMm = (static_cast<int16_t>(l.filteredMm) - static_cast<int16_t>(r.filteredMm)) / 2;
   } else if (leftValid) {
     // 仅左侧有墙（如第 1 垄末端或短垄 R4 开口）：贴左墙保持目标距离
     wallMode = WALL_LEFT_ONLY;
@@ -259,8 +306,13 @@ void CorridorTracker::runTracking(uint32_t nowMs, bool forward) {
     lastSideUpdateMs_ = sideUpdateMs;
   }
 
-  // 统一平滑加减速斜率限制（消除起步、开阔区恢复巡航与超声阶梯减速时的顿挫蹿车）
+  // 统一平滑加减速斜率限制（消除起步、开阔区恢复巡航与超声阶梯减速时的顿挫蹿车；前/倒车均支持视觉限速）
+  const bool harvestLimited = (harvestSpeedCap_ > 0);
+  if (harvestLimited) {
+    speedMag = min(speedMag, harvestSpeedCap_);
+  }
   speedMag = rampSpeed(speedMag, nowMs);
+  const int16_t steerLimit = harvestLimited ? min(params_.maxSteerPwm, speedMag) : params_.maxSteerPwm;
 
   // --------------------------------------------------------------------------
   // 4. 串级偏航角限幅 (±5°) + 轻度麦轮微横移辅助（IMU 离线时自动回退传统 PD 差速）
@@ -275,9 +327,9 @@ void CorridorTracker::runTracking(uint32_t nowMs, bool forward) {
   if (imuActive) {
     float rawYawOff = 0.0f;
     if (wallMode != WALL_NONE) {
-      // 倒车时以 IMU 死锁直线为主，横向超声外环切入角收紧至 ±2.5°、增益减半，避免倒车甩尾画龙
-      const float kpCascade = forward ? CASCADE_KP_DEG_PER_MM : (CASCADE_KP_DEG_PER_MM * 0.5f);
-      const float maxYawOff = forward ? CASCADE_MAX_YAW_DEG : (CASCADE_MAX_YAW_DEG * 0.5f);
+      // 倒车时以 IMU 锁直为主，横向超声外环切入角收紧至 ±3.5°、增益 0.75 倍，保证倒车过沟也能及时超声居中且不甩尾
+      const float kpCascade = forward ? CASCADE_KP_DEG_PER_MM : (CASCADE_KP_DEG_PER_MM * 0.75f);
+      const float maxYawOff = forward ? CASCADE_MAX_YAW_DEG : 3.5f;
       rawYawOff = kpCascade * static_cast<float>(errMm) +
                   CASCADE_KD_DEG_PER_MMS * filteredDErr_;
       rawYawOff = constrain(rawYawOff, -maxYawOff, maxYawOff);
@@ -291,12 +343,15 @@ void CorridorTracker::runTracking(uint32_t nowMs, bool forward) {
     yawErrDeg = ImuSerial::wrapAngleDeg(desiredYaw - imu_->yawDeg());
     const float yawKp = forward ? params_.kpYawHold : (params_.kpYawHold * 1.15f);
     cmdTurn = -static_cast<int16_t>(yawKp * yawErrDeg);
-    cmdTurn = constrain(cmdTurn, -params_.maxSteerPwm, params_.maxSteerPwm);
+    cmdTurn = constrain(cmdTurn, -steerLimit, steerLimit);
+    if (harvestLimited) {
+      cmdStrafe = constrain(cmdStrafe, -speedMag / 2, speedMag / 2);
+    }
     motors_->setMecanum(cmdForward, cmdStrafe, cmdTurn);
   } else {
     int16_t usSteer = static_cast<int16_t>(
         params_.kp * static_cast<float>(errMm) + params_.kd * filteredDErr_);
-    cmdTurn = constrain(forward ? -usSteer : usSteer, -params_.maxSteerPwm, params_.maxSteerPwm);
+    cmdTurn = constrain(forward ? -usSteer : usSteer, -steerLimit, steerLimit);
     motors_->setTank(cmdForward, cmdTurn);
   }
 

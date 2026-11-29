@@ -15,6 +15,8 @@ void OpenMvPort::begin(HardwareSerial* port, const char* tag, uint32_t baud) {
   lineLen_ = 0;
   inFrame_ = false;
   latest_ = OpenMvFrame{};
+  harvest_ = HarvestFrame{};
+  carpet_ = CarpetFrame{};
   rawBytes_ = 0;
   validPkts_ = 0;
   badCrcPkts_ = 0;
@@ -99,7 +101,83 @@ void OpenMvPort::handleLine(uint32_t nowMs, bool logPackets) {
     return;
   }
 
-  *star = '\0';  // 截断 '*XX'，便于 strtok 解析 CSV 字段
+  *star = '\0';  // 截断 '*XX'，便于解析 CSV 字段
+  if (strncmp(lineBuf_, "CP1,", 4) == 0) {
+    // 右侧 OpenMV 毛毯识别帧：$CP1,<seq>,<carpet:0|1>,<ratio_pct>*<XX>
+    const char* p = lineBuf_ + 4;
+    char* end1 = nullptr;
+    const unsigned long seq = strtoul(p, &end1, 10);
+    if (end1 != p && *end1 == ',' && seq <= 65535UL &&
+        (end1[1] == '0' || end1[1] == '1') && end1[2] == ',') {
+      char* end2 = nullptr;
+      const long ratio = strtol(end1 + 3, &end2, 10);
+      if (end2 != end1 + 3 && *end2 == '\0' && ratio >= 0 && ratio <= 100) {
+        carpet_.received = true;
+        carpet_.seq = static_cast<uint16_t>(seq);
+        carpet_.carpet = (end1[1] == '1');
+        carpet_.ratioPct = static_cast<uint8_t>(ratio);
+        carpet_.rxMs = nowMs;
+        validPkts_++;
+        if (logPackets) {
+          Serial.print('['); Serial.print(tag_); Serial.print(F("] CP1 #"));
+          Serial.print(carpet_.seq);
+          Serial.print(F(" carpet=")); Serial.print(carpet_.carpet ? 1 : 0);
+          Serial.print(F(" ratio=")); Serial.print(carpet_.ratioPct);
+          Serial.println('%');
+        }
+        return;
+      }
+    }
+    badCrcPkts_++;
+    return;
+  }
+  const bool isHv3 = strncmp(lineBuf_, "HV3,", 4) == 0;
+  const bool stopMode = isHv3 || strncmp(lineBuf_, "HV2,", 4) == 0;
+  if (stopMode || strncmp(lineBuf_, "HV1,", 4) == 0) {
+    const char* fields = lineBuf_ + 4;
+    char* tail = nullptr;
+    const unsigned long seq = strtoul(fields, &tail, 10);
+    bool valid = (*fields >= '0' && *fields <= '9' && seq <= 65535UL && star[3] == '\0' &&
+                  tail[0] == ',' && tail[2] == ',' && tail[4] == ',' &&
+                  (tail[1] == '0' || tail[1] == '1') && (tail[5] == '0' || tail[5] == '1') &&
+                  (tail[3] == 'N' || tail[3] == 'H' || tail[3] == 'L') &&
+                  (tail[5] == '0' || tail[3] != 'N') && (tail[1] == '1' || tail[3] == 'N'));
+    bool hasErr = false;
+    int16_t errPx = 0;
+    if (valid && isHv3) {
+      if (tail[6] == ',') {
+        char* errEnd = nullptr;
+        const long parsedErr = strtol(tail + 7, &errEnd, 10);
+        if (errEnd != tail + 7 && *errEnd == '\0') {
+          if (parsedErr >= -320 && parsedErr <= 320) {
+            hasErr = true;
+            errPx = static_cast<int16_t>(parsedErr);
+          }
+        } else {
+          valid = false;
+        }
+      } else {
+        valid = false;
+      }
+    } else if (valid) {
+      valid = (tail[6] == '\0');
+    }
+    if (valid) {
+      if (harvest_.received && harvest_.stopMode == stopMode && harvest_.seq == seq) {
+        return;
+      }
+      harvest_.received = true;
+      harvest_.seq = static_cast<uint16_t>(seq);
+      harvest_.rxMs = nowMs;
+      harvest_.nearFruit = tail[1] == '1';
+      harvest_.target = tail[3];
+      harvest_.aligned = tail[5] == '1';
+      harvest_.stopMode = stopMode;
+      harvest_.errPx = errPx;
+      harvest_.hasErr = hasErr;
+    }
+    return;
+  }
   char* fields[11];
   uint8_t count = 0;
   char* tok = strtok(lineBuf_, ",");
@@ -140,7 +218,9 @@ void OpenMvPort::handleLine(uint32_t nowMs, bool logPackets) {
 }
 
 bool OpenMvPort::isOnline(uint32_t nowMs) const {
-  return (validPkts_ > 0) && ((nowMs - latest_.rxMs) <= OPENMV_ONLINE_TIMEOUT_MS);
+  const bool mvOk = (latest_.rxMs != 0) && ((nowMs - latest_.rxMs) <= OPENMV_ONLINE_TIMEOUT_MS);
+  const bool cpOk = carpet_.received && ((nowMs - carpet_.rxMs) <= OPENMV_ONLINE_TIMEOUT_MS);
+  return (validPkts_ > 0) && (mvOk || cpOk);
 }
 
 void OpenMvPort::printStatus(uint32_t nowMs) const {
@@ -150,7 +230,11 @@ void OpenMvPort::printStatus(uint32_t nowMs) const {
   Serial.print(F(" rawB=")); Serial.print(rawBytes_);
   Serial.print(F(" okPkts=")); Serial.print(validPkts_);
   Serial.print(F(" badCrc=")); Serial.print(badCrcPkts_);
-  if (validPkts_ > 0) {
+  if (carpet_.received) {
+    Serial.print(F(" | CP1 carpet=")); Serial.print(carpet_.carpet ? 1 : 0);
+    Serial.print(F(" ratio=")); Serial.print(carpet_.ratioPct);
+    Serial.print('%');
+  } else if (validPkts_ > 0) {
     Serial.print(F(" | st=")); Serial.print(latest_.state);
     Serial.print(F(" (")); Serial.print(latest_.cx);
     Serial.print(','); Serial.print(latest_.cy);
