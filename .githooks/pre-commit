@@ -1,0 +1,98 @@
+#!/bin/sh
+# Workspace cleanliness guard for zhineng-nongzhuang.
+# Activate once per clone: git config core.hooksPath .githooks
+# Emergency bypass (use sparingly): git commit --no-verify
+
+set -eu
+
+MAX_BYTES=2097152 # 2 MB
+errors=0
+
+# 1. Block committing directly on detached HEAD
+if ! git symbolic-ref --quiet HEAD >/dev/null 2>&1; then
+    echo "[pre-commit] 拦截：当前处于 detached HEAD（游离状态），禁止直接提交。" >&2
+    echo "  请先切回分支（如 git switch main）或新建分支（git switch -c exp/xxx）。" >&2
+    errors=$((errors + 1))
+fi
+
+# 2. Inspect staged added/copied/modified/renamed files (never block deletions)
+staged_files=$(git -c core.quotepath=false diff --cached --name-only --diff-filter=ACMR)
+
+if [ -n "$staged_files" ]; then
+    if ! printf '%s\n' "$staged_files" | {
+        sub_err=0
+        while IFS= read -r path; do
+            [ -z "$path" ] && continue
+
+            lower_path=$(printf '%s' "$path" | tr '[:upper:]' '[:lower:]')
+            base=${lower_path##*/}
+            reason=""
+
+            # 2a. Forbidden directories / local artifacts
+            case "$lower_path" in
+                backup/*|*/backup/*|backups/*|*/backups/*|_scratch/*|*/_scratch/*)
+                    reason="疑似备份或本地临时目录文件"
+                    ;;
+                .pio/*|*/.pio/*|.cache/*|*/.cache/*|__pycache__/*|*/__pycache__/*)
+                    reason="本地构建或缓存产物"
+                    ;;
+            esac
+
+            # 2b. Forbidden backup / temp / duplicate filenames
+            if [ -z "$reason" ]; then
+                case "$base" in
+                    compile_commands.json)
+                        reason="本地编译数据库（不应入库）"
+                        ;;
+                    *.bak|*.old|*.orig|*.tmp|*.temp|*.swp|*.swo|*~|*.backup)
+                        reason="疑似备份或临时后缀文件"
+                        ;;
+                    *_bak|*_bak.*|*-bak|*-bak.*|*_old|*_old.*|*-old|*-old.*)
+                        reason="疑似手工/AI 备份文件"
+                        ;;
+                    *_backup|*_backup.*|*-backup|*-backup.*|*_copy|*_copy.*|*-copy|*-copy.*)
+                        reason="疑似副本/备份文件"
+                        ;;
+                    *_new|*_new.*|*-new|*-new.*|*\([0-9]\).*|*\([0-9][0-9]\).*|*副本*)
+                        reason="疑似重复拷贝或临时命名文件"
+                        ;;
+                esac
+            fi
+
+            # 2c. Version-suffixed duplicate filenames (e.g. main_v2.cpp, config-v1.1.py)
+            if [ -z "$reason" ]; then
+                if printf '%s\n' "$base" | grep -Eq '[_-]v[0-9]+([._-][0-9]+)*(\.[^.]+)?$'; then
+                    reason="疑似版本号副本文件（历史版本请交给 Git/Tag 管理）"
+                fi
+            fi
+
+            if [ -n "$reason" ]; then
+                echo "[pre-commit] 拦截文件：$path  -> $reason" >&2
+                sub_err=1
+            fi
+
+            # 2d. Oversized file guard (exact staged blob size from Git index)
+            size=$(git cat-file -s ":$path" 2>/dev/null || echo 0)
+            case "$size" in
+                ''|*[!0-9]*) size=0 ;;
+            esac
+            if [ "$size" -gt "$MAX_BYTES" ]; then
+                size_mb=$(( (size + 1048575) / 1048576 ))
+                echo "[pre-commit] 拦截大文件：$path（约 ${size_mb} MB，超过 2 MB 上限）" >&2
+                sub_err=1
+            fi
+        done
+        exit "$sub_err"
+    }; then
+        errors=$((errors + 1))
+    fi
+fi
+
+if [ "$errors" -gt 0 ]; then
+    echo "" >&2
+    echo "[pre-commit] 提交已中止，请清理上述问题后重试。" >&2
+    echo "  如确需例外提交，可显式使用：git commit --no-verify" >&2
+    exit 1
+fi
+
+exit 0

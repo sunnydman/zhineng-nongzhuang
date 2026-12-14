@@ -10,9 +10,15 @@ Desktop.ini
 
 # Add build-output rules after confirming the actual toolchain.
 
-# PlatformIO / editor / local dataset
+# PlatformIO / editor / clangd / local dataset
 .pio/
+.cache/
 .vscode/
 __pycache__/
 compile_commands.json
 数据集/
+
+# Local scratchpad (only allowed place for temporary scripts/logs/captures)
+# Note: *.bak / *_old* / *_v2* are intentionally NOT ignored so unwanted AI backups
+# show up immediately in `git status` and get blocked by .githooks/pre-commit.
+_scratch/
